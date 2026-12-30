@@ -91,16 +91,19 @@ function mediaUrl(filePath) {
 }
 
 function getEffectiveAudio(take) {
-  if (!take) return { path: null, offsetMs: 0, usingProcessed: false };
+  if (!take) return { path: null, offsetMs: 0, usingProcessed: false, versionKey: null };
   const nudge = Number(take.alignment?.manualNudgeMs) || 0;
   const base = Number(take.alignment?.offsetMs) || 0;
   if (take.activeAudioSource === 'processed_pre_aligned' && take.processedAudioPath) {
-    return { path: take.processedAudioPath, offsetMs: nudge, usingProcessed: true };
+    const ver = take.processedAudioMeta?.mtimeMs ?? take.updatedAt ?? null;
+    return { path: take.processedAudioPath, offsetMs: nudge, usingProcessed: true, versionKey: ver };
   }
   if (take.activeAudioSource === 'processed_apply_offset' && take.processedAudioPath) {
-    return { path: take.processedAudioPath, offsetMs: base + nudge, usingProcessed: true };
+    const ver = take.processedAudioMeta?.mtimeMs ?? take.updatedAt ?? null;
+    return { path: take.processedAudioPath, offsetMs: base + nudge, usingProcessed: true, versionKey: ver };
   }
-  return { path: take.rawAudioPath, offsetMs: base + nudge, usingProcessed: false };
+  const ver = take.rawAudioMeta?.mtimeMs ?? take.updatedAt ?? null;
+  return { path: take.rawAudioPath, offsetMs: base + nudge, usingProcessed: false, versionKey: ver };
 }
 
 function updateTimecodeUi() {
@@ -140,7 +143,7 @@ async function loadMediaForActiveTake() {
 
   if (eff.path) {
     try {
-      await audioEngine.loadAudioUrl(mediaUrl(eff.path));
+      await audioEngine.loadAudioUrl(mediaUrl(eff.path), eff.versionKey);
     } catch (err) {
       showToast(`加载音频预览失败：${err.message}`, 'err');
     }
@@ -816,6 +819,10 @@ function tick() {
   $('vuFillR').style.width = `${right}%`;
   requestAnimationFrame(tick);
 }
+
+window.addEventListener('beforeunload', () => {
+  audioEngine.dispose();
+});
 
 // Bootstrap
 (async () => {

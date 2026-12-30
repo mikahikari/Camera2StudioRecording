@@ -78,10 +78,12 @@ async function probeMedia(filePath) {
     if (den > 0 && num > 0) fps = Number((num / den).toFixed(2));
   }
 
+  const stat = fs.statSync(filePath);
   return {
     path: filePath,
     fileName: path.basename(filePath),
-    sizeBytes: fs.statSync(filePath).size,
+    sizeBytes: stat.size,
+    mtimeMs: stat.mtimeMs,
     durationSec: Number(durationSec.toFixed(4)),
     hasVideo: Boolean(videoStream),
     hasAudio: Boolean(audioStream),
@@ -129,17 +131,26 @@ async function extractMonoPcm(filePath, targetSampleRate = 16000) {
   return new Float32Array(copy.buffer);
 }
 
+function parseFiniteNumber(value, fallback) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+const COMP_MAKEUP_GAIN = 1.5;
+
 /**
  * Builds the FFmpeg audio filter graph for aligned guitar processing:
- *  - High-pass & low-pass
+ *  - High-pass & low-pass (Butterworth 2nd-order Q = 0.7071)
  *  - 3-band musical EQ (Low 110Hz, Mid 950Hz, High 4200Hz)
- *  - Optional dynamics compressor
- *  - Optional true stereo convolution reverb (using `afir` + matching IR WAV)
- *  - Output gain & optional EBU R128 loudness normalization (-14 LUFS)
+ *  - Optional dynamics compressor (matching Web Audio knee ≈ 9 dB & makeup = 1.5)
+ *  - Optional true stereo convolution reverb (using `afir=dry=1:wet=1:gtype=none` + matching IR WAV)
+ *  - Output gain & optional EBU R128 loudness normalization (-14 LUFS) & output limiter (0.96)
  */
 function buildFxFilterSteps({
   inputLabel,
   irInputIndex = null,
+  irChannels = 2,
   fx = {},
   outputLabel = 'g_fx',
 }) {
@@ -150,35 +161,36 @@ function buildFxFilterSteps({
   chain.push('aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo');
 
   if (fx.enabled) {
-    const hpHz = Number(fx.highPassHz) || 0;
+    const hpHz = parseFiniteNumber(fx.highPassHz, 0);
     if (hpHz >= 20) chain.push(`highpass=f=${Math.min(400, hpHz)}`);
 
-    const lpHz = Number(fx.lowPassHz) || 0;
+    const lpHz = parseFiniteNumber(fx.lowPassHz, 0);
     if (lpHz >= 1500 && lpHz < 19500) chain.push(`lowpass=f=${lpHz}`);
 
-    const lowDb = Number(fx.lowGainDb) || 0;
+    const lowDb = parseFiniteNumber(fx.lowGainDb, 0);
     if (Math.abs(lowDb) >= 0.1) chain.push(`equalizer=f=110:t=q:w=0.8:g=${lowDb.toFixed(2)}`);
 
-    const midDb = Number(fx.midGainDb) || 0;
+    const midDb = parseFiniteNumber(fx.midGainDb, 0);
     if (Math.abs(midDb) >= 0.1) chain.push(`equalizer=f=950:t=q:w=1.0:g=${midDb.toFixed(2)}`);
 
-    const highDb = Number(fx.highGainDb) || 0;
+    const highDb = parseFiniteNumber(fx.highGainDb, 0);
     if (Math.abs(highDb) >= 0.1) chain.push(`equalizer=f=4200:t=q:w=0.9:g=${highDb.toFixed(2)}`);
 
     if (fx.compEnabled) {
-      const threshDb = Number.isFinite(Number(fx.compThresholdDb)) ? Number(fx.compThresholdDb) : -18;
-      const threshLin = Math.pow(10, Math.max(-48, Math.min(-2, threshDb)) / 20);
-      const ratio = Math.max(1.2, Math.min(12, Number(fx.compRatio) || 3));
-      chain.push(`acompressor=threshold=${threshLin.toFixed(5)}:ratio=${ratio.toFixed(2)}:attack=8:release=120:makeup=1.5`);
+      const threshDb = Math.max(-48, Math.min(0, parseFiniteNumber(fx.compThresholdDb, -18)));
+      const threshLin = Math.min(1, Math.pow(10, threshDb / 20));
+      const ratio = Math.max(1.2, Math.min(12, parseFiniteNumber(fx.compRatio, 3)));
+      chain.push(`acompressor=threshold=${threshLin.toFixed(5)}:ratio=${ratio.toFixed(2)}:attack=8:release=120:knee=2.8284:makeup=${COMP_MAKEUP_GAIN}`);
     }
   }
 
+  const rawWetMix = parseFiniteNumber(fx.reverbMix, 0);
   const useReverb = Boolean(
     fx.enabled &&
     irInputIndex !== null &&
     fx.reverbPreset &&
     fx.reverbPreset !== 'none' &&
-    (Number(fx.reverbMix) || 0) > 0.005
+    rawWetMix > 0.005
   );
 
   if (useReverb) {
@@ -188,17 +200,25 @@ function buildFxFilterSteps({
     const dryLabel = `${outputLabel}_dry`;
     const wetSrcLabel = `${outputLabel}_wetsrc`;
     const wetConvLabel = `${outputLabel}_wetconv`;
-    const wetMix = Math.max(0, Math.min(0.85, Number(fx.reverbMix) || 0.22));
+    const irLabel = `${outputLabel}_ir`;
+    const wetMix = Math.max(0, Math.min(0.85, rawWetMix));
     const dryGain = Math.cos(wetMix * Math.PI * 0.5);
     const wetGain = Math.sin(wetMix * Math.PI * 0.5) * 1.15;
+    const isMonoIr = Number(irChannels) === 1;
 
     parts.push(`[${preLabel}]asplit=2[${dryLabel}][${wetSrcLabel}]`);
-    parts.push(`[${wetSrcLabel}][${irInputIndex}:a]afir=dry=0:wet=10[afir_raw_${outputLabel}]`);
-    parts.push(`[afir_raw_${outputLabel}]volume=${(wetGain * 0.1).toFixed(4)}[${wetConvLabel}]`);
+    if (isMonoIr) {
+      parts.push(`[${irInputIndex}:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono[${irLabel}]`);
+      parts.push(`[${wetSrcLabel}][${irLabel}]afir=dry=1:wet=1:gtype=none:irfmt=mono[afir_raw_${outputLabel}]`);
+    } else {
+      parts.push(`[${irInputIndex}:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[${irLabel}]`);
+      parts.push(`[${wetSrcLabel}][${irLabel}]afir=dry=1:wet=1:gtype=none[afir_raw_${outputLabel}]`);
+    }
+    parts.push(`[afir_raw_${outputLabel}]volume=${wetGain.toFixed(4)}[${wetConvLabel}]`);
     parts.push(`[${dryLabel}]volume=${dryGain.toFixed(4)}[${dryLabel}_g]`);
 
     const postChain = [];
-    const gainDb = Number(fx.gainDb) || 0;
+    const gainDb = parseFiniteNumber(fx.gainDb, 0);
     if (Math.abs(gainDb) >= 0.1) postChain.push(`volume=${gainDb.toFixed(2)}dB`);
     if (fx.normalizeLufs) postChain.push('loudnorm=I=-14:TP=-1.5:LRA=11');
     postChain.push('alimiter=limit=0.96:attack=0.5:release=40');
@@ -209,7 +229,7 @@ function buildFxFilterSteps({
     );
   } else {
     if (fx.enabled) {
-      const gainDb = Number(fx.gainDb) || 0;
+      const gainDb = parseFiniteNumber(fx.gainDb, 0);
       if (Math.abs(gainDb) >= 0.1) chain.push(`volume=${gainDb.toFixed(2)}dB`);
       if (fx.normalizeLufs) chain.push('loudnorm=I=-14:TP=-1.5:LRA=11');
     }
@@ -265,9 +285,23 @@ function resolveIrPath(fx, irCacheDir) {
   }
   return ensureIrWavFile(irCacheDir, {
     presetId: fx.reverbPreset,
-    decaySec: Number(fx.reverbDecay),
-    preDelayMs: Number(fx.preDelayMs),
+    decaySec: fx.reverbDecay,
+    preDelayMs: fx.preDelayMs,
   });
+}
+
+async function resolveIrInput(fx, irCacheDir) {
+  const irPath = resolveIrPath(fx, irCacheDir);
+  if (!irPath) return { irPath: null, irChannels: 2 };
+  if (fx.reverbPreset === 'custom') {
+    try {
+      const meta = await probeMedia(irPath);
+      return { irPath, irChannels: meta.audio?.channels || 2 };
+    } catch {
+      return { irPath, irChannels: 2 };
+    }
+  }
+  return { irPath, irChannels: 2 };
 }
 
 /**
@@ -285,7 +319,7 @@ async function renderAlignedAudioWav({
   irCacheDir,
 }) {
   fs.mkdirSync(path.dirname(outputWavPath), { recursive: true });
-  const irPath = resolveIrPath(fx, irCacheDir);
+  const { irPath, irChannels } = await resolveIrInput(fx, irCacheDir);
   const args = ['-y', '-v', 'error', '-i', audioPath];
   let irInputIndex = null;
   if (irPath) {
@@ -300,7 +334,7 @@ async function renderAlignedAudioWav({
   const adjustedOffsetMs = offsetMs - trimStartSec * 1000;
 
   const filterParts = [];
-  filterParts.push(...buildFxFilterSteps({ inputLabel: '0:a', irInputIndex, fx, outputLabel: 'g_fx' }));
+  filterParts.push(...buildFxFilterSteps({ inputLabel: '0:a', irInputIndex, irChannels, fx, outputLabel: 'g_fx' }));
   filterParts.push(
     ...buildTimeAlignSteps({
       inputLabel: 'g_fx',
@@ -350,7 +384,7 @@ async function exportAlignedVideo({
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const videoMeta = await probeMedia(videoPath);
   const videoDur = videoMeta.durationSec;
-  const irPath = resolveIrPath(fx, irCacheDir);
+  const { irPath, irChannels } = await resolveIrInput(fx, irCacheDir);
 
   const isTrimEncode = videoMode === 'trim_encode';
   const startSec = isTrimEncode ? Math.max(0, Number(trimStartSec) || 0) : 0;
@@ -374,7 +408,7 @@ async function exportAlignedVideo({
   }
 
   const filterParts = [];
-  filterParts.push(...buildFxFilterSteps({ inputLabel: '1:a', irInputIndex, fx, outputLabel: 'g_fx' }));
+  filterParts.push(...buildFxFilterSteps({ inputLabel: '1:a', irInputIndex, irChannels, fx, outputLabel: 'g_fx' }));
   filterParts.push(
     ...buildTimeAlignSteps({
       inputLabel: 'g_fx',
@@ -528,6 +562,7 @@ module.exports = {
   runProcess,
   probeMedia,
   extractMonoPcm,
+  buildFxFilterSteps,
   renderAlignedAudioWav,
   exportAlignedVideo,
   exportAlignedStemsBundle,

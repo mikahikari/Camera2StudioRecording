@@ -26,9 +26,15 @@ const MIME_MAP = {
   '.m4a': 'audio/mp4',
 };
 
+function parseQueryNumber(raw) {
+  if (raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 function startLocalMediaServer() {
   return new Promise((resolve, reject) => {
-    mediaServer = http.createServer((req, res) => {
+    mediaServer = http.createServer(async (req, res) => {
       try {
         const urlObj = new URL(req.url, 'http://127.0.0.1');
         if (urlObj.searchParams.get('token') !== mediaToken) {
@@ -42,10 +48,10 @@ function startLocalMediaServer() {
           targetPath = urlObj.searchParams.get('path');
         } else if (urlObj.pathname === '/reverb-ir') {
           const presetId = urlObj.searchParams.get('preset') || 'plate';
-          const decaySec = Number(urlObj.searchParams.get('decay'));
-          const preDelayMs = Number(urlObj.searchParams.get('preDelay'));
+          const decaySec = parseQueryNumber(urlObj.searchParams.get('decay'));
+          const preDelayMs = parseQueryNumber(urlObj.searchParams.get('preDelay'));
           const customIrPath = urlObj.searchParams.get('customPath') || null;
-          targetPath = core.getReverbIrFile({ presetId, decaySec, preDelayMs, customIrPath });
+          targetPath = await core.getReverbIrFileAsync({ presetId, decaySec, preDelayMs, customIrPath });
         }
 
         if (!targetPath || !fs.existsSync(targetPath)) {

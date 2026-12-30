@@ -59,6 +59,12 @@ function streamFile(req, res, targetPath) {
   }
 }
 
+function parseQueryNumber(raw) {
+  if (raw === null || raw === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 async function startStandaloneServer({ port = 38480, baseDir = path.join(__dirname, '..') } = {}) {
   const core = new ToneSyncCore({ baseDir });
   await core.init();
@@ -74,10 +80,10 @@ async function startStandaloneServer({ port = 38480, baseDir = path.join(__dirna
         return;
       }
       if (req.method === 'GET' && p === '/reverb-ir') {
-        const filePath = core.getReverbIrFile({
+        const filePath = await core.getReverbIrFileAsync({
           presetId: urlObj.searchParams.get('preset') || 'plate',
-          decaySec: Number(urlObj.searchParams.get('decay')),
-          preDelayMs: Number(urlObj.searchParams.get('preDelay')),
+          decaySec: parseQueryNumber(urlObj.searchParams.get('decay')),
+          preDelayMs: parseQueryNumber(urlObj.searchParams.get('preDelay')),
           customIrPath: urlObj.searchParams.get('customPath') || null,
         });
         streamFile(req, res, filePath);

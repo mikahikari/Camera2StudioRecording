@@ -10,7 +10,7 @@ const {
   exportAlignedStemsBundle,
 } = require('./ffmpeg');
 const { alignAudioTracks, computeWaveformPeaks } = require('./aligner');
-const { REVERB_PRESETS, ensureIrWavFile } = require('./reverbIr');
+const { REVERB_PRESETS, ensureIrWavFile, ensureIrWavFileAsync } = require('./reverbIr');
 const {
   HOTKEY_MAP,
   detectStudioOne,
@@ -412,11 +412,21 @@ class ToneSyncCore extends EventEmitter {
   }
 
   getReverbIrFile({ presetId, decaySec, preDelayMs, customIrPath }) {
-    if (presetId === 'custom' && customIrPath && fs.existsSync(customIrPath)) {
-      return customIrPath;
+    if (presetId === 'custom') {
+      if (customIrPath && fs.existsSync(customIrPath)) return customIrPath;
+      return null;
     }
     if (!presetId || presetId === 'none') return null;
     return ensureIrWavFile(this.irCacheDir, { presetId, decaySec, preDelayMs });
+  }
+
+  async getReverbIrFileAsync({ presetId, decaySec, preDelayMs, customIrPath }) {
+    if (presetId === 'custom') {
+      if (customIrPath && fs.existsSync(customIrPath)) return customIrPath;
+      return null;
+    }
+    if (!presetId || presetId === 'none') return null;
+    return ensureIrWavFileAsync(this.irCacheDir, { presetId, decaySec, preDelayMs });
   }
 
   async startSyncedRecording(origin = 'desktop') {

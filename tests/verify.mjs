@@ -185,6 +185,15 @@ async function runTests() {
     console.log(`Exported MP4 residual sync error: ${residualCheck.offsetMs} ms (conf: ${residualCheck.confidence}%)`);
     assert.ok(Math.abs(residualCheck.offsetMs) < 12.0, `Exported MP4 residual drift too large: ${residualCheck.offsetMs} ms`);
 
+    // Verify built-in convolution reverb actually produced audible tail energy after the last note (~10.1s..11.5s)
+    const tailStart = Math.floor(10.15 * 16000);
+    const tailEnd = Math.min(exportedPcm.length, Math.floor(11.4 * 16000));
+    let tailSumSq = 0;
+    for (let i = tailStart; i < tailEnd; i++) tailSumSq += exportedPcm[i] * exportedPcm[i];
+    const reverbTailRms = Math.sqrt(tailSumSq / Math.max(1, tailEnd - tailStart));
+    console.log(`Exported MP4 reverb tail RMS (10.15s..11.4s): ${reverbTailRms.toFixed(6)}`);
+    assert.ok(reverbTailRms > 0.002, `Expected audible convolution reverb tail RMS > 0.002, got ${reverbTailRms.toFixed(6)}`);
+
     console.log('=== [4/6] Studio One Round-Trip Workflow (00:00 Aligned Stems -> External Reverb -> Zero-Realign Re-Export) ===');
     const stemsRes = await core.exportAlignedStems(alignedPos.id, { trimMode: 'copy' });
     assert.ok(fs.existsSync(stemsRes.bundle.alignedVideoPath), 'Aligned video stem missing');
@@ -208,7 +217,7 @@ async function runTests() {
       '-y', '-v', 'error',
       '-i', stemsRes.bundle.alignedWavPath,
       '-i', hallIr,
-      '-filter_complex', '[0:a]asplit=2[d][w];[w][1:a]afir=dry=0:wet=10,volume=0.035[wr];[d][wr]amix=inputs=2:duration=first:normalize=0[out]',
+      '-filter_complex', '[0:a]asplit=2[d][w];[w][1:a]afir=dry=1:wet=1:gtype=none,volume=0.35[wr];[d][wr]amix=inputs=2:duration=first:normalize=0[out]',
       '-map', '[out]',
       '-c:a', 'pcm_s24le', '-ar', '48000',
       studioOneProcessedWav,

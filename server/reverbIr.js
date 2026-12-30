@@ -8,6 +8,41 @@ const path = require('path');
  */
 
 const SAMPLE_RATE = 48000;
+const MIN_DECAY_SEC = 0.25;
+const MAX_DECAY_SEC = 6.0;
+const MIN_PREDELAY_MS = 0;
+const MAX_PREDELAY_MS = 120;
+const DEFAULT_MAX_CACHE_FILES = 32;
+
+const _inFlightIrWrites = new Map();
+
+function parseOptionalFinite(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function normalizeIrParams({ presetId = 'plate', decaySec, preDelayMs } = {}) {
+  if (!presetId || presetId === 'none') {
+    return null;
+  }
+  const preset = (REVERB_PRESETS[presetId] && presetId !== 'none')
+    ? REVERB_PRESETS[presetId]
+    : REVERB_PRESETS.plate;
+  const parsedDecay = parseOptionalFinite(decaySec);
+  const parsedPreDelay = parseOptionalFinite(preDelayMs);
+  const rawDecay = parsedDecay !== null ? parsedDecay : (preset.decaySec || 1.6);
+  const rawPreDelay = parsedPreDelay !== null ? parsedPreDelay : (preset.preDelayMs ?? 14);
+  const clampedDecay = Number(Math.max(MIN_DECAY_SEC, Math.min(MAX_DECAY_SEC, rawDecay)).toFixed(2));
+  const clampedPreDelay = Math.round(Math.max(MIN_PREDELAY_MS, Math.min(MAX_PREDELAY_MS, rawPreDelay)));
+  return {
+    preset,
+    presetId: preset.id,
+    decaySec: clampedDecay,
+    preDelayMs: clampedPreDelay,
+    fileName: `ir_${preset.id}_d${clampedDecay}_p${clampedPreDelay}.wav`,
+  };
+}
 
 const REVERB_PRESETS = {
   none: {
@@ -81,10 +116,19 @@ function generateStereoIrSamples({
   decaySec,
   preDelayMs,
   sampleRate = SAMPLE_RATE,
-}) {
-  const preset = REVERB_PRESETS[presetId] || REVERB_PRESETS.plate;
-  const rt60 = Math.max(0.25, Math.min(6.0, Number.isFinite(decaySec) ? decaySec : preset.decaySec || 1.6));
-  const preDelay = Math.max(0, Math.min(120, Number.isFinite(preDelayMs) ? preDelayMs : preset.preDelayMs || 14));
+} = {}) {
+  if (!presetId || presetId === 'none') {
+    return {
+      left: new Float32Array(0),
+      right: new Float32Array(0),
+      sampleRate,
+      totalSamples: 0,
+    };
+  }
+  const normalized = normalizeIrParams({ presetId, decaySec, preDelayMs });
+  const preset = normalized.preset;
+  const rt60 = normalized.decaySec;
+  const preDelay = normalized.preDelayMs;
   const preDelaySamples = Math.round((preDelay / 1000) * sampleRate);
   const tailSamples = Math.round(rt60 * 1.15 * sampleRate);
   const totalSamples = Math.max(1024, preDelaySamples + tailSamples);
@@ -92,7 +136,7 @@ function generateStereoIrSamples({
   const left = new Float32Array(totalSamples);
   const right = new Float32Array(totalSamples);
 
-  const seedBase = presetId.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 1337);
+  const seedBase = preset.id.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 1337);
   const randL = mulberry32(seedBase + 17);
   const randR = mulberry32(seedBase + 997);
 
@@ -211,29 +255,188 @@ function encodeStereoWav32Float(left, right, sampleRate) {
   return buffer;
 }
 
-function ensureIrWavFile(cacheDir, { presetId = 'plate', decaySec, preDelayMs }) {
-  fs.mkdirSync(cacheDir, { recursive: true });
-  const preset = REVERB_PRESETS[presetId] || REVERB_PRESETS.plate;
-  const d = Number((Number.isFinite(decaySec) ? decaySec : preset.decaySec || 1.6).toFixed(2));
-  const p = Math.round(Number.isFinite(preDelayMs) ? preDelayMs : preset.preDelayMs || 14);
-  const safeName = `ir_${preset.id}_d${d}_p${p}.wav`;
-  const filePath = path.join(cacheDir, safeName);
-  if (!fs.existsSync(filePath)) {
-    const { left, right, sampleRate } = generateStereoIrSamples({
-      presetId: preset.id,
-      decaySec: d,
-      preDelayMs: p,
-    });
-    const wavBuf = encodeStereoWav32Float(left, right, sampleRate);
-    fs.writeFileSync(filePath, wavBuf);
+function touchFileMtime(filePath) {
+  try {
+    const now = new Date();
+    fs.utimesSync(filePath, now, now);
+  } catch {
+    // Non-fatal if locked or unsupported
   }
+}
+
+function pruneIrCacheDir(cacheDir, { maxFiles = DEFAULT_MAX_CACHE_FILES, keepPath = null } = {}) {
+  if (!cacheDir || maxFiles <= 0 || !fs.existsSync(cacheDir)) return 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(cacheDir);
+  } catch {
+    return 0;
+  }
+
+  const nowMs = Date.now();
+  const irFiles = [];
+  for (const name of entries) {
+    const full = path.join(cacheDir, name);
+    if (/^\.ir_.*\.tmp$/i.test(name)) {
+      // Opportunistically clean up abandoned temp files older than 5 minutes
+      try {
+        const st = fs.statSync(full);
+        if (nowMs - st.mtimeMs > 5 * 60 * 1000) fs.unlinkSync(full);
+      } catch {}
+      continue;
+    }
+    if (!/^ir_.*\.wav$/i.test(name)) continue;
+    try {
+      const st = fs.statSync(full);
+      if (st.isFile()) {
+        irFiles.push({ path: full, mtimeMs: st.mtimeMs });
+      }
+    } catch {}
+  }
+
+  if (irFiles.length <= maxFiles) return 0;
+  irFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const normalizedKeep = keepPath ? path.resolve(keepPath) : null;
+  let removed = 0;
+  let kept = 0;
+  for (const item of irFiles) {
+    const isKeep = normalizedKeep && path.resolve(item.path) === normalizedKeep;
+    if (isKeep || kept < maxFiles) {
+      kept++;
+      continue;
+    }
+    try {
+      fs.unlinkSync(item.path);
+      removed++;
+    } catch {
+      // Ignore transient Windows EBUSY/EPERM if file is being read
+    }
+  }
+  return removed;
+}
+
+function writeAtomicSync(filePath, wavBuf) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, wavBuf);
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch (renameErr) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+      if (!fs.existsSync(filePath)) throw renameErr;
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+async function writeAtomicAsync(filePath, wavBuf) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(
+    dir,
+    `.${base}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  );
+  try {
+    await fs.promises.writeFile(tmpPath, wavBuf);
+    try {
+      await fs.promises.rename(tmpPath, filePath);
+    } catch (renameErr) {
+      try { await fs.promises.unlink(tmpPath); } catch {}
+      if (!fs.existsSync(filePath)) throw renameErr;
+    }
+  } catch (err) {
+    try { await fs.promises.unlink(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+function ensureIrWavFile(cacheDir, { presetId = 'plate', decaySec, preDelayMs } = {}, options = {}) {
+  const normalized = normalizeIrParams({ presetId, decaySec, preDelayMs });
+  if (!normalized) return null;
+
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const filePath = path.join(cacheDir, normalized.fileName);
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_CACHE_FILES;
+
+  if (fs.existsSync(filePath)) {
+    touchFileMtime(filePath);
+    return filePath;
+  }
+
+  const { left, right, sampleRate } = generateStereoIrSamples({
+    presetId: normalized.presetId,
+    decaySec: normalized.decaySec,
+    preDelayMs: normalized.preDelayMs,
+  });
+  const wavBuf = encodeStereoWav32Float(left, right, sampleRate);
+  writeAtomicSync(filePath, wavBuf);
+  pruneIrCacheDir(cacheDir, { maxFiles, keepPath: filePath });
   return filePath;
+}
+
+async function ensureIrWavFileAsync(cacheDir, { presetId = 'plate', decaySec, preDelayMs } = {}, options = {}) {
+  const normalized = normalizeIrParams({ presetId, decaySec, preDelayMs });
+  if (!normalized) return null;
+
+  await fs.promises.mkdir(cacheDir, { recursive: true });
+  const filePath = path.join(cacheDir, normalized.fileName);
+  const maxFiles = options.maxFiles ?? DEFAULT_MAX_CACHE_FILES;
+
+  if (fs.existsSync(filePath)) {
+    touchFileMtime(filePath);
+    return filePath;
+  }
+
+  const inFlightKey = path.resolve(filePath);
+  if (_inFlightIrWrites.has(inFlightKey)) {
+    return _inFlightIrWrites.get(inFlightKey);
+  }
+
+  const task = (async () => {
+    // Yield once so HTTP request routing/timers stay responsive before synthesis
+    await new Promise((resolve) => setImmediate(resolve));
+    if (fs.existsSync(filePath)) {
+      touchFileMtime(filePath);
+      return filePath;
+    }
+    const { left, right, sampleRate } = generateStereoIrSamples({
+      presetId: normalized.presetId,
+      decaySec: normalized.decaySec,
+      preDelayMs: normalized.preDelayMs,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    const wavBuf = encodeStereoWav32Float(left, right, sampleRate);
+    await writeAtomicAsync(filePath, wavBuf);
+    pruneIrCacheDir(cacheDir, { maxFiles, keepPath: filePath });
+    return filePath;
+  })();
+
+  _inFlightIrWrites.set(inFlightKey, task);
+  try {
+    return await task;
+  } finally {
+    if (_inFlightIrWrites.get(inFlightKey) === task) {
+      _inFlightIrWrites.delete(inFlightKey);
+    }
+  }
 }
 
 module.exports = {
   REVERB_PRESETS,
   SAMPLE_RATE,
+  DEFAULT_MAX_CACHE_FILES,
+  normalizeIrParams,
   generateStereoIrSamples,
   encodeStereoWav32Float,
+  pruneIrCacheDir,
   ensureIrWavFile,
+  ensureIrWavFileAsync,
 };
