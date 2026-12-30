@@ -14,6 +14,7 @@ const {
   sanitizeSettingsPatch,
   sanitizeExportStemsOptions,
   sanitizeExportVideoOptions,
+  sanitizeAlignmentPatch,
   resolveAllowedRevealPath,
   isTrustedRendererUrl,
   createLocalMediaRequestHandler,
@@ -138,8 +139,8 @@ function registerIpc() {
   });
 
   handleTrustedIpc('tonesync:rename-take', async (_ev, takeId, name) => {
-    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
-    assertStringOrNull(name, 'name');
+    if (typeof takeId !== 'string' || !takeId.trim()) throw new Error('无效的 takeId');
+    if (typeof name !== 'string') throw new Error('Take 名称必须是字符串');
     core.renameTake(takeId, name);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
@@ -243,9 +244,9 @@ function registerIpc() {
   });
 
   handleTrustedIpc('tonesync:update-alignment', async (_ev, takeId, patch) => {
-    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
-    if (!isPlainObject(patch)) throw new Error('对齐参数必须是普通对象');
-    core.updateAlignment(takeId, patch);
+    if (typeof takeId !== 'string' || !takeId.trim()) throw new Error('无效的 takeId');
+    const cleanPatch = sanitizeAlignmentPatch(patch);
+    core.updateAlignment(takeId, cleanPatch);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 

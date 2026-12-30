@@ -21,9 +21,12 @@ const {
   triggerStudioOneHotkey,
 } = require('../server/studioOne');
 const {
+  isUncPath,
+  validateLocalPathString,
   sanitizeSettingsPatch,
   sanitizeExportStemsOptions,
   sanitizeExportVideoOptions,
+  sanitizeAlignmentPatch,
   resolveAllowedRevealPath,
   isTrustedRendererUrl,
   createLocalMediaRequestHandler,
@@ -547,6 +550,132 @@ async function testIssue11(tmpRoot, media) {
       body: JSON.stringify({ takeId: stTake.id, options: { outputPath: path.join(tmpRoot, 'pwn.mp4') } }),
     });
     assert.equal(badExportVid.status, 403);
+
+    // 6b) Mixed-slash UNC & Win32 device path bypass attempts must be blocked everywhere
+    const mixedUncPayloads = [
+      '\\/127.0.0.1\\c$\\Windows',
+      '/\\127.0.0.1/c$/Windows',
+      '\\/?/C:/Windows/win.ini',
+      '/\\.\\PhysicalDrive0',
+      '\\\\127.0.0.1\\c$',
+      '//127.0.0.1/c$',
+    ];
+    for (const badUnc of mixedUncPayloads) {
+      assert.equal(isUncPath(badUnc), true, `isUncPath must detect ${badUnc}`);
+      assert.throws(() => validateLocalPathString(badUnc, 'testPath'), /UNC|设备路径/);
+      assert.throws(() => resolveAllowedRevealPath(standalone.core, badUnc), /UNC|非法/);
+      const uncRes = await httpRequest({
+        port: sPort,
+        method: 'POST',
+        reqPath: '/api/update-settings',
+        headers: { 'Content-Type': 'application/json', 'X-ToneSync-Token': sToken },
+        body: JSON.stringify({ studioOneSongDir: badUnc }),
+      });
+      assert.equal(uncRes.status, 403, `POST /api/update-settings must block mixed-slash UNC: ${badUnc}`);
+    }
+    assert.equal(isUncPath(media.mp4Path), false, 'Valid local media path must not be treated as UNC');
+    assert.equal(isUncPath(''), false, 'Empty path must not be treated as UNC');
+    assert.equal(
+      standalone.core.store.getState().settings.studioOneSongDir,
+      '',
+      'Blocked UNC paths must never be persisted to settings'
+    );
+
+    // 6c) Alignment patch whitelist & strict numeric/boolean validation (prevents offsetMs.toFixed crash)
+    for (const badPatch of [
+      null,
+      [],
+      { offsetMs: 'not-a-num' },
+      { offsetMs: NaN },
+      { manualNudgeMs: Infinity },
+      { postAlignNudgeMs: 9999999 },
+      { locked: 'true' },
+      { evilKey: 1 },
+    ]) {
+      assert.throws(
+        () => sanitizeAlignmentPatch(badPatch),
+        (err) => err && err.statusCode === 400,
+        `sanitizeAlignmentPatch must reject ${JSON.stringify(badPatch)} with statusCode=400`
+      );
+    }
+    const badAlignRes = await httpRequest({
+      port: sPort,
+      method: 'POST',
+      reqPath: '/api/update-alignment',
+      headers: { 'Content-Type': 'application/json', 'X-ToneSync-Token': sToken },
+      body: JSON.stringify({ takeId: stTake.id, patch: { offsetMs: 'not-a-num', evilKey: 1 } }),
+    });
+    assert.equal(badAlignRes.status, 400, 'Invalid alignment patch must return HTTP 400');
+    const stTakeAfterBadAlign = standalone.core.store.getState().takes.find((t) => t.id === stTake.id);
+    assert.equal(typeof stTakeAfterBadAlign.alignment.offsetMs, 'number');
+    assert.equal(stTakeAfterBadAlign.alignment.evilKey, undefined);
+    const effAfterBadAlign = standalone.core.getEffectiveAudioAndOffset(stTakeAfterBadAlign);
+    assert.equal(Number.isFinite(effAfterBadAlign.offsetMs), true);
+
+    // 6d) Take name & takeId / mode type validation across ProjectStore & standalone API
+    assert.throws(
+      () => standalone.core.createTake({ evil: 1 }),
+      (err) => err && err.statusCode === 400,
+      'ProjectStore.createTake must reject non-string name with statusCode=400'
+    );
+    const badTypeRequests = [
+      ['/api/create-take', { name: { evil: 1 } }],
+      ['/api/rename-take', { takeId: stTake.id, name: { evil: 1 } }],
+      ['/api/select-take', { takeId: { bad: 1 } }],
+      ['/api/delete-take', { takeId: 12345 }],
+      ['/api/set-audio-source', { takeId: stTake.id, mode: { bad: 1 } }],
+      ['/api/update-alignment', { takeId: 12345, patch: { locked: true } }],
+      ['/api/export-stems', { takeId: { bad: 1 } }],
+      ['/api/export-video', { takeId: [] }],
+    ];
+    for (const [endpoint, payload] of badTypeRequests) {
+      const badTypeRes = await httpRequest({
+        port: sPort,
+        method: 'POST',
+        reqPath: endpoint,
+        headers: { 'Content-Type': 'application/json', 'X-ToneSync-Token': sToken },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badTypeRes.status, 400, `${endpoint} with invalid argument type must return HTTP 400`);
+    }
+
+    // 6e) Legacy corrupted sessions.json with non-string take.name & non-numeric alignment fields loads safely
+    const legacyDir = path.join(tmpRoot, 'legacy_corrupt_take_fields');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, 'sessions.json'),
+      JSON.stringify({
+        settings: {},
+        activeTakeId: 'take_legacy_1',
+        takes: [
+          {
+            id: 'take_legacy_1',
+            name: { evil: 1 },
+            rawAudioPath: media.wavPath,
+            activeAudioSource: 'raw',
+            alignment: {
+              offsetMs: 'not-a-num',
+              manualNudgeMs: null,
+              postAlignNudgeMs: 'bad',
+              locked: 'truthy',
+              evilKey: 1,
+            },
+          },
+        ],
+      })
+    );
+    const legacyStore = new ProjectStore(legacyDir);
+    const normalizedTake = legacyStore.getActiveTake();
+    assert.equal(typeof normalizedTake.name, 'string', 'Corrupt non-string take.name must normalize to string');
+    assert.equal(normalizedTake.alignment.offsetMs, 0);
+    assert.equal(normalizedTake.alignment.manualNudgeMs, 0);
+    assert.equal(normalizedTake.alignment.postAlignNudgeMs, 0);
+    assert.equal(normalizedTake.alignment.evilKey, undefined);
+    const legacyEff = standalone.core.getEffectiveAudioAndOffset({
+      ...normalizedTake,
+      alignment: { offsetMs: 'broken', manualNudgeMs: {}, postAlignNudgeMs: 'nan' },
+    });
+    assert.equal(legacyEff.offsetMs, 0, 'getEffectiveAudioAndOffset must never crash on corrupt alignment fields');
 
     // 7) Legitimate authenticated POST succeeds
     const okSettings = await httpRequest({

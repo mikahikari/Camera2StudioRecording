@@ -884,17 +884,24 @@ export function initApp(deps = {}) {
   });
 
   // Transport Controls
+  let playToggleSeq = 0;
+
   async function togglePlay() {
     if (audioEngine.isPlaying) {
+      playToggleSeq += 1;
       audioEngine.pause();
       $('btnPlayToggle').textContent = '播放';
       return;
     }
     if (!videoEl.src) return;
+    const reqSeq = ++playToggleSeq;
     try {
-      await audioEngine.play();
-      $('btnPlayToggle').textContent = '暂停';
+      const started = await audioEngine.play();
+      if (reqSeq !== playToggleSeq) return;
+      $('btnPlayToggle').textContent = started !== false && audioEngine.isPlaying ? '暂停' : '播放';
     } catch (err) {
+      if (reqSeq !== playToggleSeq) return;
+      $('btnPlayToggle').textContent = audioEngine.isPlaying ? '暂停' : '播放';
       showToast(`播放失败：${err.message}`, 'err');
     }
   }
@@ -1229,7 +1236,8 @@ export function initApp(deps = {}) {
       await flushPendingFx(state?.activeTakeId);
       const res = await api.exportAlignedStems(state.activeTakeId, { trimMode: exportVideoMode });
       renderAll(res.snapshot);
-      showToast('已导出 00:00 同起点对齐分轨包（视频 + 24-bit WAV），可直接拖入 Studio One 混音');
+      const stemsNotice = res.bundle?.notice ? `（${res.bundle.notice}）` : '';
+      showToast(`已导出 00:00 同起点对齐分轨包（视频 + 24-bit WAV），可直接拖入 Studio One 混音${stemsNotice}`);
       await api.revealPath(res.bundle.alignedWavPath);
     } catch (err) {
       showToast(err.message, 'err');
@@ -1283,7 +1291,8 @@ export function initApp(deps = {}) {
       $('exportProgressFill').style.width = '100%';
       $('exportProgressText').textContent = '100%';
       renderAll(res.snapshot);
-      showToast('原生对齐成品 MP4 导出完成！');
+      const exportNotice = res.exportRecord?.notice ? `（${res.exportRecord.notice}）` : '';
+      showToast(`原生对齐成品 MP4 导出完成！${exportNotice}`);
       await api.revealPath(res.exportRecord.outputPath);
     } catch (err) {
       showToast(err.message, 'err');

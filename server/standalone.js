@@ -17,6 +17,7 @@ const {
   sanitizeSettingsPatch,
   sanitizeExportStemsOptions,
   sanitizeExportVideoOptions,
+  sanitizeAlignmentPatch,
   parseQueryNumber,
   resolveAllowedMediaPath,
   resolveAllowedIrPathAsync,
@@ -58,6 +59,20 @@ function createHttpError(statusCode, message) {
   const err = new Error(message);
   err.statusCode = statusCode;
   return err;
+}
+
+function assertRequiredString(value, fieldName) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw createHttpError(400, `${fieldName} 必须是非空字符串`);
+  }
+  return value;
+}
+
+function assertOptionalString(value, fieldName) {
+  if (value !== null && value !== undefined && typeof value !== 'string') {
+    throw createHttpError(400, `${fieldName} 必须是字符串`);
+  }
+  return value;
 }
 
 function readBodyJson(req, maxBytes = MAX_JSON_BODY_BYTES) {
@@ -293,51 +308,74 @@ async function startStandaloneServer({
           }
           result = await core.updateSettings(cleanPatch);
         } else if (p === '/api/create-take') {
+          assertOptionalString(body.name, 'name');
           core.createTake(body.name);
           result = await core.getFullSnapshot();
         } else if (p === '/api/select-take') {
+          assertRequiredString(body.takeId, 'takeId');
           core.selectTake(body.takeId);
           result = await core.getFullSnapshot();
         } else if (p === '/api/rename-take') {
+          assertRequiredString(body.takeId, 'takeId');
+          if (typeof body.name !== 'string') {
+            throw createHttpError(400, 'name 必须是字符串');
+          }
           core.renameTake(body.takeId, body.name);
           result = await core.getFullSnapshot();
         } else if (p === '/api/delete-take') {
+          assertRequiredString(body.takeId, 'takeId');
           core.deleteTake(body.takeId);
           result = await core.getFullSnapshot();
         } else if (p === '/api/attach-video') {
+          assertOptionalString(body.takeId, 'takeId');
           const safePath = validateMediaFilePath(body.filePath, 'video');
           await core.attachVideo(safePath, body.takeId);
           result = await core.getFullSnapshot();
         } else if (p === '/api/attach-raw-audio') {
+          assertOptionalString(body.takeId, 'takeId');
           const safePath = validateMediaFilePath(body.filePath, 'audio');
           await core.attachRawAudio(safePath, body.takeId);
           result = await core.getFullSnapshot();
         } else if (p === '/api/attach-processed-audio') {
-          if (body.mode !== null && body.mode !== undefined && !ALLOWED_AUDIO_SOURCE_MODES.has(body.mode)) {
+          assertOptionalString(body.takeId, 'takeId');
+          if (
+            body.mode !== null &&
+            body.mode !== undefined &&
+            (typeof body.mode !== 'string' || !ALLOWED_AUDIO_SOURCE_MODES.has(body.mode))
+          ) {
             throw createHttpError(400, `无效的音频源模式: ${String(body.mode)}`);
           }
           const safePath = validateMediaFilePath(body.filePath, 'audio');
           await core.attachProcessedAudio(safePath, body.takeId, body.mode);
           result = await core.getFullSnapshot();
         } else if (p === '/api/set-audio-source') {
+          assertRequiredString(body.takeId, 'takeId');
+          if (typeof body.mode !== 'string' || !ALLOWED_AUDIO_SOURCE_MODES.has(body.mode)) {
+            throw createHttpError(400, `无效的音频源模式: ${String(body.mode)}`);
+          }
           core.setActiveAudioSource(body.takeId, body.mode);
           result = await core.getFullSnapshot();
         } else if (p === '/api/auto-align') {
+          assertOptionalString(body.takeId, 'takeId');
           await core.runAutoAlign(body.takeId);
           const snap = await core.getFullSnapshot();
           const waveforms = await core.getTakeWaveforms(snap.activeTakeId);
           result = { ...snap, waveforms };
         } else if (p === '/api/update-alignment') {
-          if (!isPlainObject(body.patch)) throw createHttpError(400, '对齐参数必须是对象');
-          core.updateAlignment(body.takeId, body.patch);
+          assertRequiredString(body.takeId, 'takeId');
+          const cleanPatch = sanitizeAlignmentPatch(body.patch);
+          core.updateAlignment(body.takeId, cleanPatch);
           result = await core.getFullSnapshot();
         } else if (p === '/api/get-waveforms') {
+          assertOptionalString(body.takeId, 'takeId');
           result = await core.getTakeWaveforms(body.takeId);
         } else if (p === '/api/update-fx') {
+          assertRequiredString(body.takeId, 'takeId');
           if (!isPlainObject(body.fxPatch)) throw createHttpError(400, '效果器参数必须是对象');
           core.updateFx(body.takeId, body.fxPatch);
           result = await core.getFullSnapshot();
         } else if (p === '/api/update-trim') {
+          assertRequiredString(body.takeId, 'takeId');
           if (!isPlainObject(body.trimPatch)) throw createHttpError(400, '裁切参数必须是对象');
           core.updateTrim(body.takeId, body.trimPatch);
           result = await core.getFullSnapshot();
@@ -349,10 +387,12 @@ async function startStandaloneServer({
           core.studioOneStatus = await detectStudioOne();
           result = await core.getFullSnapshot();
         } else if (p === '/api/export-stems') {
+          assertRequiredString(body.takeId, 'takeId');
           const cleanOptions = sanitizeExportStemsOptions(body.options);
           const r = await core.exportAlignedStems(body.takeId, cleanOptions);
           result = { bundle: r.bundle, snapshot: await core.getFullSnapshot() };
         } else if (p === '/api/export-video') {
+          assertRequiredString(body.takeId, 'takeId');
           const cleanOptions = sanitizeExportVideoOptions(body.options);
           const r = await core.exportFinalVideo(body.takeId, cleanOptions);
           result = { exportRecord: r.exportRecord, snapshot: await core.getFullSnapshot() };

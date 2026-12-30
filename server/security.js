@@ -42,6 +42,10 @@ const ALLOWED_EXPORT_AUDIO_CODECS = Object.freeze(new Set(['aac', 'flac', 'pcm']
 const ALLOWED_AUDIO_SOURCE_MODES = Object.freeze(
   new Set(['raw', 'processed_pre_aligned', 'processed_apply_offset'])
 );
+const ALLOWED_ALIGNMENT_KEYS = Object.freeze(
+  new Set(['offsetMs', 'manualNudgeMs', 'postAlignNudgeMs', 'locked'])
+);
+const MAX_ALIGNMENT_MS = 600000;
 
 function createSecurityError(message, statusCode = 400) {
   const err = new Error(message);
@@ -68,8 +72,13 @@ function isUncPath(filePath) {
   if (filePath.includes('\0')) return true;
   const trimmed = filePath.trim();
   if (!trimmed) return false;
-  if (/^(\\\\|\/\/)/.test(trimmed)) return true;
-  if (/^\\\\[?.]\\/i.test(trimmed)) return true;
+  if (/^[/\\]{2}/.test(trimmed)) return true;
+  try {
+    const resolved = path.resolve(trimmed);
+    if (/^[/\\]{2}/.test(resolved)) return true;
+  } catch {
+    return true;
+  }
   return false;
 }
 
@@ -289,6 +298,35 @@ function sanitizeExportVideoOptions(options = {}) {
   return clean;
 }
 
+function sanitizeAlignmentPatch(patch) {
+  if (!isPlainObject(patch)) {
+    throw createSecurityError('对齐参数必须是普通对象', 400);
+  }
+  const clean = {};
+  for (const key of Object.keys(patch)) {
+    if (!ALLOWED_ALIGNMENT_KEYS.has(key)) {
+      throw createSecurityError(`不允许修改未知对齐字段: ${key}`, 400);
+    }
+    const val = patch[key];
+    if (val === undefined) continue;
+    if (key === 'locked') {
+      if (typeof val !== 'boolean') {
+        throw createSecurityError('locked 必须是布尔值', 400);
+      }
+      clean.locked = val;
+    } else {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw createSecurityError(`${key} 必须是有限数字`, 400);
+      }
+      if (Math.abs(val) > MAX_ALIGNMENT_MS) {
+        throw createSecurityError(`${key} 超出允许范围 (±${MAX_ALIGNMENT_MS}ms)`, 400);
+      }
+      clean[key] = val === 0 ? 0 : val;
+    }
+  }
+  return clean;
+}
+
 function collectRegisteredTakeMediaPaths(core) {
   const allowed = new Set();
   const state = core?.store?.getState?.();
@@ -345,6 +383,7 @@ function resolveAllowedMediaPath(core, targetPath) {
   const resolved = path.resolve(targetPath);
   try {
     const real = fs.realpathSync(resolved);
+    if (isUncPath(real)) return null;
     if (!fs.statSync(real).isFile()) return null;
     if (!ALLOWED_MEDIA_EXTS.has(path.extname(real).toLowerCase())) return null;
     return real;
@@ -375,7 +414,7 @@ function _resolveCustomIrAllowed(core, customIrPath, trustedIrFiles) {
   }
   try {
     const real = fs.realpathSync(path.resolve(customIrPath));
-    if (!fs.statSync(real).isFile() || path.extname(real).toLowerCase() !== '.wav' || !isWaveFile(real)) {
+    if (isUncPath(real) || !fs.statSync(real).isFile() || path.extname(real).toLowerCase() !== '.wav' || !isWaveFile(real)) {
       return { allowed: false, path: null };
     }
     return { allowed: true, path: real };
@@ -475,6 +514,9 @@ function resolveAllowedRevealPath(core, targetPath, { trustedDirs = null } = {})
   const resolved = path.resolve(targetPath);
   if (!fs.existsSync(resolved)) return null;
   const real = fs.realpathSync(resolved);
+  if (isUncPath(real)) {
+    throw new Error('拒绝打开非法或 UNC 路径');
+  }
   const realTrusted =
     allowedExact.has(normalizePathForCompare(real)) ||
     Array.from(allowedDirs).some((dir) => isPathInsideDir(real, dir));
@@ -781,6 +823,7 @@ module.exports = {
   ALLOWED_EXPORT_VIDEO_MODES,
   ALLOWED_EXPORT_AUDIO_CODECS,
   ALLOWED_AUDIO_SOURCE_MODES,
+  ALLOWED_ALIGNMENT_KEYS,
   isPlainObject,
   timingSafeTokenEqual,
   isUncPath,
@@ -794,6 +837,7 @@ module.exports = {
   sanitizeLoadedSettings,
   sanitizeExportStemsOptions,
   sanitizeExportVideoOptions,
+  sanitizeAlignmentPatch,
   collectRegisteredTakeMediaPaths,
   collectRegisteredCustomIrPaths,
   parseQueryNumber,

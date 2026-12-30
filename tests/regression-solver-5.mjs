@@ -428,6 +428,7 @@ function createMockEnvironment() {
       this.isPlaying = true;
       this.playCalls += 1;
       await videoEl.play();
+      return true;
     },
     pause() {
       this.isPlaying = false;
@@ -1264,6 +1265,98 @@ async function testIssue4TrimValidationAndMaskConsistency() {
   app.destroy();
 }
 
+async function testRound2PlaybackCancelAndExportNoticeToast() {
+  console.log('[Round 2] togglePlay cancelled return=false guard & export fallback notice toast');
+  const env = createMockEnvironment();
+  const take = makeTake('takeR2', 'Take R2', {
+    videoPath: 'C:\\v.webm',
+    rawAudioPath: 'C:\\a.wav',
+    videoMeta: { fileName: 'v.webm', durationSec: 8, video: { width: 1280, height: 720 } },
+    rawAudioMeta: { fileName: 'a.wav', durationSec: 8 },
+  });
+
+  // Case 1: play() resolves false (e.g. cancelled via pause() mid-play) -> button MUST stay '播放'
+  let resolveFirstPlay;
+  let playAttempt = 0;
+  env.audioEngine.play = async () => {
+    playAttempt += 1;
+    if (playAttempt === 1) {
+      return new Promise((resolve) => {
+        resolveFirstPlay = () => {
+          env.audioEngine.isPlaying = false;
+          resolve(false);
+        };
+      });
+    }
+    if (playAttempt === 2) {
+      env.audioEngine.isPlaying = false;
+      throw new Error('autoplay blocked');
+    }
+    env.audioEngine.isPlaying = true;
+    return true;
+  };
+
+  const revealed = [];
+  const api = {
+    getBootstrap: async () => makeSnapshot([take], take.id),
+    getWaveforms: async () => ({ takeId: take.id, videoWaveform: null, audioWaveform: null }),
+    exportAlignedStems: async () => ({
+      bundle: {
+        alignedWavPath: 'C:\\exports\\stems.wav',
+        notice: '源视频编码 vp9 不兼容 .mp4 容器的无损直拷贝，分轨视频已自动转码为 H.264 (libx264)',
+      },
+      snapshot: makeSnapshot([take], take.id),
+    }),
+    exportFinalVideo: async () => ({
+      exportRecord: {
+        outputPath: 'C:\\exports\\out.mp4',
+        notice: '源视频编码 vp9 不兼容 .mp4 容器的无损直拷贝，已自动转码为 H.264 (libx264)',
+      },
+      snapshot: makeSnapshot([take], take.id),
+    }),
+    revealPath: async (p) => {
+      revealed.push(p);
+      return true;
+    },
+    onEvent: () => () => {},
+  };
+
+  const app = initApp({ window: env.win, document: env.doc, api, audioEngine: env.audioEngine, autoTick: false });
+  await app.ready;
+
+  // Attempt 1: play() resolves false -> button stays '播放'
+  const p1 = env.byId.get('btnPlayToggle').onclick();
+  resolveFirstPlay();
+  await p1;
+  assert.equal(env.byId.get('btnPlayToggle').textContent, '播放', 'Cancelled play() returning false must keep button label as 播放');
+
+  // Attempt 2: play() rejects -> button stays '播放' and error toast shown
+  await env.byId.get('btnPlayToggle').onclick();
+  assert.equal(env.byId.get('btnPlayToggle').textContent, '播放', 'Failed play() must keep button label as 播放');
+  assert.ok(env.byId.get('toast').className.includes('err'));
+
+  // Attempt 3: play() returns true -> button switches to '暂停'
+  await env.byId.get('btnPlayToggle').onclick();
+  assert.equal(env.byId.get('btnPlayToggle').textContent, '暂停', 'Successful play() must switch button label to 暂停');
+
+  // Export stems toast must include bundle.notice
+  await env.byId.get('btnExportStems').onclick();
+  assert.ok(
+    env.byId.get('toast').textContent.includes('自动转码为 H.264'),
+    `Stems export toast must display fallback notice, got: ${env.byId.get('toast').textContent}`
+  );
+
+  // Export MP4 toast must include exportRecord.notice
+  await env.byId.get('btnExportMp4').onclick();
+  assert.ok(
+    env.byId.get('toast').textContent.includes('自动转码为 H.264'),
+    `MP4 export toast must display fallback notice, got: ${env.byId.get('toast').textContent}`
+  );
+  assert.equal(revealed.length, 2);
+
+  app.destroy();
+}
+
 async function runAll() {
   console.log('=== Running solver-5 regression tests for Issues #1, #2, #4 ===');
   await testIssue1PreloadContract();
@@ -1275,7 +1368,8 @@ async function runAll() {
   testIssue4WaveformZoomDragAndPointerCleanup();
   testIssue4TimecodeRulerAndNegativeOffset();
   await testIssue4TrimValidationAndMaskConsistency();
-  console.log('\nALL SOLVER-5 REGRESSION TESTS (9 GROUPS) PASSED!');
+  await testRound2PlaybackCancelAndExportNoticeToast();
+  console.log('\nALL SOLVER-5 REGRESSION TESTS (10 GROUPS) PASSED!');
 }
 
 runAll().catch((err) => {

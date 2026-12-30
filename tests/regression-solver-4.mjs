@@ -600,6 +600,22 @@ async function testIssue13() {
       false,
       'WAV whose file size < riffSize+8 must be rejected as incomplete'
     );
+    const garbageWavPath = path.join(tmpRoot, 'garbage_non_riff.wav');
+    fs.writeFileSync(garbageWavPath, Buffer.alloc(4096, 0x58));
+    assert.equal(
+      checkAudioHeaderComplete(garbageWavPath, 4096),
+      false,
+      'Non-RIFF/RF64/BW64 garbage .wav file must be rejected as incomplete'
+    );
+    const wrongMagicWavPath = path.join(tmpRoot, 'wrong_magic.wav');
+    const wrongMagicBuf = Buffer.alloc(4096, 0x20);
+    wrongMagicBuf.write('JUNK', 0, 'ascii');
+    fs.writeFileSync(wrongMagicWavPath, wrongMagicBuf);
+    assert.equal(
+      checkAudioHeaderComplete(wrongMagicWavPath, 4096),
+      false,
+      'WAV file with invalid leading magic bytes must return false'
+    );
 
     const dirWrite = path.join(tmpRoot, 'open_write');
     fs.mkdirSync(dirWrite, { recursive: true });

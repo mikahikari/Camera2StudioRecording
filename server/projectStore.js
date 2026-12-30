@@ -39,6 +39,24 @@ function sleepSync(ms) {
   }
 }
 
+function createValidationError(message, statusCode = 400) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function toFiniteNumber(value, fallback = 0) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toNullableFiniteNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
 class ProjectStore {
   constructor(dataDir, { renameRetries = 8, retryDelaysMs = null } = {}) {
     this.dataDir = dataDir;
@@ -72,21 +90,25 @@ class ProjectStore {
   _normalizeTake(take) {
     if (!take || typeof take !== 'object') return take;
     const align = take.alignment && typeof take.alignment === 'object' ? take.alignment : {};
+    const safeName =
+      typeof take.name === 'string' && take.name.trim()
+        ? take.name.trim()
+        : (typeof take.id === 'string' && take.id.trim() ? take.id.trim() : 'Take');
     return {
       ...take,
+      name: safeName,
       alignment: {
-        offsetMs: 0,
-        coarseOffsetMs: 0,
-        manualNudgeMs: 0,
-        postAlignNudgeMs: 0,
-        confidence: null,
-        zScore: null,
-        method: null,
-        reliability: null,
-        locked: false,
-        alignedAt: null,
-        ...align,
-        postAlignNudgeMs: Number(align.postAlignNudgeMs) || 0,
+        offsetMs: toFiniteNumber(align.offsetMs, 0),
+        coarseOffsetMs: toFiniteNumber(align.coarseOffsetMs, 0),
+        manualNudgeMs: toFiniteNumber(align.manualNudgeMs, 0),
+        postAlignNudgeMs: toFiniteNumber(align.postAlignNudgeMs, 0),
+        confidence: toNullableFiniteNumber(align.confidence),
+        zScore: toNullableFiniteNumber(align.zScore),
+        ...(align.peakRatio !== undefined ? { peakRatio: toNullableFiniteNumber(align.peakRatio) } : {}),
+        method: typeof align.method === 'string' ? align.method : null,
+        reliability: typeof align.reliability === 'string' ? align.reliability : null,
+        locked: Boolean(align.locked),
+        alignedAt: typeof align.alignedAt === 'string' ? align.alignedAt : null,
       },
     };
   }
@@ -214,12 +236,16 @@ class ProjectStore {
   }
 
   _buildTakeObject(name = null, index = 1) {
+    if (name !== null && name !== undefined && typeof name !== 'string') {
+      throw createValidationError('Take 名称必须是字符串', 400);
+    }
+    const cleanName = typeof name === 'string' ? name.trim() : '';
     const id = `take_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     const now = new Date();
     const stamp = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
     return {
       id,
-      name: name || `Take ${String(index).padStart(2, '0')} (${stamp})`,
+      name: cleanName || `Take ${String(index).padStart(2, '0')} (${stamp})`,
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
       videoPath: null,
@@ -279,6 +305,9 @@ class ProjectStore {
   }
 
   setActiveTake(takeId) {
+    if (typeof takeId !== 'string' || !takeId.trim()) {
+      throw createValidationError('takeId 必须是非空字符串', 400);
+    }
     const found = this.state.takes.find((t) => t.id === takeId);
     if (!found) throw new Error(`找不到指定 Take: ${takeId}`);
     const nextState = {
@@ -290,6 +319,9 @@ class ProjectStore {
   }
 
   updateTake(takeId, updater) {
+    if (typeof takeId !== 'string' || !takeId.trim()) {
+      throw createValidationError('takeId 必须是非空字符串', 400);
+    }
     const idx = this.state.takes.findIndex((t) => t.id === takeId);
     if (idx === -1) throw new Error(`找不到 Take: ${takeId}`);
     const current = this.state.takes[idx];
@@ -306,6 +338,9 @@ class ProjectStore {
   }
 
   deleteTake(takeId) {
+    if (typeof takeId !== 'string' || !takeId.trim()) {
+      throw createValidationError('takeId 必须是非空字符串', 400);
+    }
     const remaining = this.state.takes.filter((t) => t.id !== takeId);
     let nextTakes = remaining;
     let nextActiveTakeId = this.state.activeTakeId;

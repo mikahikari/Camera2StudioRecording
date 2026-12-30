@@ -28,9 +28,22 @@ const {
   isUncPath,
   isWaveFile,
   validateMediaFilePath,
+  sanitizeAlignmentPatch,
   collectRegisteredCustomIrPaths,
   normalizePathForCompare,
 } = require('./security');
+
+function toFiniteNumber(value, fallback = 0) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function createBadRequestError(message) {
+  const err = new Error(message);
+  err.statusCode = 400;
+  return err;
+}
 
 function isSameFilePath(a, b) {
   if (!a || !b) return false;
@@ -372,7 +385,14 @@ class ToneSyncCore extends EventEmitter {
   }
 
   renameTake(takeId, name) {
-    return this.store.updateTake(takeId, (t) => ({ ...t, name: String(name || t.name).trim() || t.name }));
+    if (typeof takeId !== 'string' || !takeId.trim()) {
+      throw createBadRequestError('takeId 必须是非空字符串');
+    }
+    if (typeof name !== 'string') {
+      throw createBadRequestError('Take 名称必须是字符串');
+    }
+    const trimmed = name.trim();
+    return this.store.updateTake(takeId, (t) => ({ ...t, name: trimmed || t.name }));
   }
 
   async attachVideo(filePath, takeId = null) {
@@ -535,8 +555,10 @@ class ToneSyncCore extends EventEmitter {
             if (Math.abs(corr.offsetMs) <= 15) {
               mode = 'processed_pre_aligned';
             } else {
-              const bakedOffset =
-                Number(take.stemsBundle.bakedOffsetMs ?? (take.alignment?.offsetMs || 0) + (take.alignment?.manualNudgeMs || 0));
+              const bakedOffset = toFiniteNumber(
+                take.stemsBundle.bakedOffsetMs,
+                toFiniteNumber(take.alignment?.offsetMs, 0) + toFiniteNumber(take.alignment?.manualNudgeMs, 0)
+              );
               const trimStartMs = (Number(take.stemsBundle.trimStartSec) || 0) * 1000;
               const expectedRawOffsetVsStem = bakedOffset - trimStartMs;
               if (Math.abs(corr.offsetMs) > 25 && Math.abs(corr.offsetMs - expectedRawOffsetVsStem) <= 25) {
@@ -598,8 +620,13 @@ class ToneSyncCore extends EventEmitter {
   }
 
   setActiveAudioSource(takeId, mode) {
+    if (typeof takeId !== 'string' || !takeId.trim()) {
+      throw createBadRequestError('takeId 必须是非空字符串');
+    }
     const valid = new Set(['raw', 'processed_pre_aligned', 'processed_apply_offset']);
-    if (!valid.has(mode)) throw new Error(`无效的音频源模式: ${mode}`);
+    if (typeof mode !== 'string' || !valid.has(mode)) {
+      throw createBadRequestError(`无效的音频源模式: ${String(mode)}`);
+    }
     return this.store.updateTake(takeId, (t) => ({
       ...t,
       activeAudioSource: mode,
@@ -609,15 +636,18 @@ class ToneSyncCore extends EventEmitter {
   getEffectiveAudioAndOffset(take) {
     if (take.activeAudioSource === 'processed_pre_aligned' && take.processedAudioPath) {
       // Only apply post-alignment micro-nudge (never double-apply pre-export manualNudgeMs!)
+      const postNudge = toFiniteNumber(take.alignment?.postAlignNudgeMs, 0);
       return {
         audioPath: take.processedAudioPath,
-        offsetMs: Number((take.alignment?.postAlignNudgeMs || 0).toFixed(2)),
+        offsetMs: Number(postNudge.toFixed(2)),
         usingProcessed: true,
         applyBuiltInFx: false,
       };
     }
+    const baseOffset = toFiniteNumber(take.alignment?.offsetMs, 0);
+    const manualNudge = toFiniteNumber(take.alignment?.manualNudgeMs, 0);
+    const totalOffset = baseOffset + manualNudge;
     if (take.activeAudioSource === 'processed_apply_offset' && take.processedAudioPath) {
-      const totalOffset = (take.alignment?.offsetMs || 0) + (take.alignment?.manualNudgeMs || 0);
       return {
         audioPath: take.processedAudioPath,
         offsetMs: Number(totalOffset.toFixed(2)),
@@ -625,7 +655,6 @@ class ToneSyncCore extends EventEmitter {
         applyBuiltInFx: false,
       };
     }
-    const totalOffset = (take.alignment?.offsetMs || 0) + (take.alignment?.manualNudgeMs || 0);
     return {
       audioPath: take.rawAudioPath,
       offsetMs: Number(totalOffset.toFixed(2)),
@@ -722,18 +751,19 @@ class ToneSyncCore extends EventEmitter {
   }
 
   updateAlignment(takeId, patch) {
+    const cleanPatch = sanitizeAlignmentPatch(patch);
     return this.store.updateTake(takeId, (t) => ({
       ...t,
       alignment: {
         ...t.alignment,
-        ...patch,
+        ...cleanPatch,
       },
     }));
   }
 
   updateFx(takeId, fxPatch) {
     if (!isPlainObject(fxPatch)) {
-      throw new Error('效果器参数必须是普通对象');
+      throw createBadRequestError('效果器参数必须是普通对象');
     }
     const cleanPatch = { ...fxPatch };
     if (Object.prototype.hasOwnProperty.call(cleanPatch, 'customIrPath')) {
@@ -754,6 +784,9 @@ class ToneSyncCore extends EventEmitter {
   }
 
   updateTrim(takeId, trimPatch) {
+    if (!isPlainObject(trimPatch)) {
+      throw createBadRequestError('裁切参数必须是普通对象');
+    }
     return this.store.updateTake(takeId, (t) => {
       const merged = {
         ...t.trim,
@@ -761,24 +794,24 @@ class ToneSyncCore extends EventEmitter {
       };
       const startSec = Number(merged.startSec ?? 0);
       if (!Number.isFinite(startSec) || startSec < 0) {
-        throw new Error(`裁切起始时间无效: ${merged.startSec}`);
+        throw createBadRequestError(`裁切起始时间无效: ${merged.startSec}`);
       }
       const videoDur = Number(t.videoMeta?.durationSec) || 0;
       if (videoDur > 0 && startSec >= videoDur) {
-        throw new Error(`裁切起始时间 (${startSec.toFixed(2)}s) 不能大于或等于视频总时长 (${videoDur.toFixed(2)}s)`);
+        throw createBadRequestError(`裁切起始时间 (${startSec.toFixed(2)}s) 不能大于或等于视频总时长 (${videoDur.toFixed(2)}s)`);
       }
 
       let endSec = merged.endSec;
       if (endSec !== null && endSec !== undefined && endSec !== '') {
         endSec = Number(endSec);
         if (!Number.isFinite(endSec)) {
-          throw new Error(`裁切结束时间无效: ${merged.endSec}`);
+          throw createBadRequestError(`裁切结束时间无效: ${merged.endSec}`);
         }
         if (videoDur > 0) {
           endSec = Math.min(videoDur, endSec);
         }
         if (endSec <= startSec) {
-          throw new Error(`裁切结束时间 (${endSec.toFixed(2)}s) 必须大于起始时间 (${startSec.toFixed(2)}s)`);
+          throw createBadRequestError(`裁切结束时间 (${endSec.toFixed(2)}s) 必须大于起始时间 (${startSec.toFixed(2)}s)`);
         }
       } else {
         endSec = videoDur > 0 ? videoDur : null;
@@ -932,10 +965,10 @@ class ToneSyncCore extends EventEmitter {
     }
 
     const settings = this.store.getState().settings;
-    const safeName = take.name.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_') || 'Take';
+    const safeName = String(take.name || 'Take').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_') || 'Take';
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const bundleDir = options.bundleDir || path.join(settings.exportDir || this.exportsDir, `${safeName}_AlignedStems_${stamp}`);
-    const totalOffsetMs = (take.alignment.offsetMs || 0) + (take.alignment.manualNudgeMs || 0);
+    const totalOffsetMs = toFiniteNumber(take.alignment?.offsetMs, 0) + toFiniteNumber(take.alignment?.manualNudgeMs, 0);
 
     const res = await exportAlignedStemsBundle({
       videoPath: take.videoPath,
@@ -979,7 +1012,7 @@ class ToneSyncCore extends EventEmitter {
     if (!eff.audioPath) throw new Error('缺少音频轨道');
 
     const settings = this.store.getState().settings;
-    const safeName = take.name.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_') || 'Take';
+    const safeName = String(take.name || 'Take').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_') || 'Take';
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const outDir = options.outputDir || settings.exportDir || this.exportsDir;
     const outFile = options.outputPath || path.join(outDir, `${safeName}_Synced_${stamp}.mp4`);
@@ -1051,6 +1084,7 @@ class ToneSyncCore extends EventEmitter {
       audioPath: eff.audioPath,
       offsetMs: exportOffsetMs,
       videoMode,
+      audioCodec: options.audioCodec,
       trimStartSec,
       trimEndSec,
       fx: fxForExport,

@@ -813,6 +813,37 @@ async function runIssue6Tests(tmpRoot, irCacheDir) {
   assert.throws(() => reloadedStore.updateSettings({ exportDir: blockingFile }));
   assert.equal(reloadedStore.getState().settings.exportDir, prevExportDir, 'Invalid updateSettings must not pollute in-memory state');
 
+  // 6.7 ToneSyncCore.exportFinalVideo must forward options.audioCodec (e.g. 'pcm' -> pcm_s24le in .mov)
+  console.log('[6.7] ToneSyncCore.exportFinalVideo audioCodec forwarding check');
+  const codecCore = new ToneSyncCore({ baseDir: path.join(tmpRoot, 'i6_codec_core'), httpPort: 0, httpsPort: 0 });
+  try {
+    const codecVid = path.join(tmpRoot, 'i6_codec_src.mp4');
+    await runProcess(ffmpegPath, [
+      '-y', '-v', 'error',
+      '-f', 'lavfi', '-i', 'color=c=0x102030:s=320x180:r=25:d=2.0',
+      '-f', 'lavfi', '-i', 'sine=f=330:r=48000:d=2.0',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest',
+      codecVid,
+    ]);
+    const cTake = codecCore.createTake('AudioCodecForward');
+    await codecCore.attachVideo(codecVid, cTake.id);
+    await codecCore.attachRawAudio(testAudioWav, cTake.id);
+    const pcmOutMov = path.join(tmpRoot, 'i6_codec_out.mov');
+    await codecCore.exportFinalVideo(cTake.id, {
+      videoMode: 'copy',
+      audioCodec: 'pcm',
+      outputPath: pcmOutMov,
+    });
+    const pcmMeta = await probeMedia(pcmOutMov);
+    assert.equal(
+      pcmMeta.audio?.codec,
+      'pcm_s24le',
+      `exportFinalVideo({ audioCodec: 'pcm' }) to .mov must encode pcm_s24le, got ${pcmMeta.audio?.codec}`
+    );
+  } finally {
+    await codecCore.shutdown();
+  }
+
   console.log('ISSUE #6 ALL SUB-TESTS PASSED!');
 }
 

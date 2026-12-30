@@ -759,6 +759,8 @@ function checkAudioHeaderComplete(fullPath, fileSize) {
           const riffSize64 = Number(buf.readBigUInt64LE(20));
           if (riffSize64 > 0 && fileSize < riffSize64 + 8) return false;
         }
+      } else {
+        return false;
       }
     }
     return true;
