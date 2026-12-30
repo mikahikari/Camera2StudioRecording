@@ -13,6 +13,8 @@ const { alignAudioTracks, computeWaveformPeaks } = require('./aligner');
 const { REVERB_PRESETS, ensureIrWavFile } = require('./reverbIr');
 const {
   HOTKEY_MAP,
+  warmStudioOneHelper,
+  shutdownStudioOneWorker,
   detectStudioOne,
   triggerStudioOneHotkey,
   listRecentAudioFiles,
@@ -46,8 +48,14 @@ class ToneSyncCore extends EventEmitter {
 
     this.waveformCache = new Map(); // filePath -> { mtimeMs, peaks, durationSec }
     this.isRecording = false;
+    this.recordingStartedAt = null;
+    this._recordingSessionId = 0;
+    this._countdownTimer = null;
+    this._countdownResolve = null;
     this.studioOneStatus = { running: false };
     this._studioOnePollTimer = null;
+    this._studioOnePollInFlight = false;
+    this._isShuttingDown = false;
 
     this._wireEvents();
   }
@@ -79,7 +87,7 @@ class ToneSyncCore extends EventEmitter {
       }
     });
 
-    this.lan.on('video-uploaded', async (info) => {
+    this.lan.onVideoUploaded = async (info) => {
       try {
         const take = await this.attachVideo(info.path);
         this.emit('event', {
@@ -87,28 +95,67 @@ class ToneSyncCore extends EventEmitter {
           fileName: info.originalName,
           take,
         });
-        // If both video and audio are now present and alignment isn't locked, auto-align!
-        if (take.videoPath && take.rawAudioPath && !take.alignment.locked) {
-          const aligned = await this.runAutoAlign(take.id);
-          this.emit('event', { type: 'auto-aligned', take: aligned });
+        // If both video and audio are now present and alignment isn't locked, auto-align asynchronously
+        if (take.videoPath && take.rawAudioPath && !take.alignment.locked && !this._isShuttingDown) {
+          this.runAutoAlign(take.id)
+            .then((aligned) => {
+              if (!this._isShuttingDown) {
+                this.emit('event', { type: 'auto-aligned', take: aligned });
+              }
+            })
+            .catch((err) => {
+              if (!this._isShuttingDown) {
+                this.emit('event', { type: 'error', message: `自动对齐失败: ${err.message}` });
+              }
+            });
         }
+        return take;
       } catch (err) {
         this.emit('event', { type: 'error', message: `导入 iPhone 视频失败: ${err.message}` });
+        throw err;
       }
-    });
+    };
 
     this.lan.on('clients-changed', (count) => {
       this.emit('event', { type: 'lan-clients', count });
     });
 
+    this.lan.on('client-hello', (_msg, ws) => {
+      this.lan.sendTo(ws, {
+        type: 'state_sync',
+        isRecording: this.isRecording,
+        startedAt: this.recordingStartedAt,
+        sessionId: this._recordingSessionId,
+        serverTimeMs: Date.now(),
+      });
+    });
+
     this.lan.on('mobile-request-start', async () => {
-      const res = await this.startSyncedRecording('iphone');
-      this.emit('event', { type: 'recording-state', isRecording: true, origin: 'iphone', studioOne: res.studioOne });
+      try {
+        const res = await this.startSyncedRecording('iphone');
+        this.emit('event', {
+          type: 'recording-state',
+          isRecording: Boolean(res.isRecording),
+          origin: 'iphone',
+          studioOne: res.studioOne,
+        });
+      } catch (err) {
+        this.emit('event', { type: 'error', message: `远程开始录音失败: ${err.message}` });
+      }
     });
 
     this.lan.on('mobile-request-stop', async () => {
-      const res = await this.stopSyncedRecording('iphone');
-      this.emit('event', { type: 'recording-state', isRecording: false, origin: 'iphone', studioOne: res.studioOne });
+      try {
+        const res = await this.stopSyncedRecording('iphone');
+        this.emit('event', {
+          type: 'recording-state',
+          isRecording: Boolean(res.isRecording),
+          origin: 'iphone',
+          studioOne: res.studioOne,
+        });
+      } catch (err) {
+        this.emit('event', { type: 'error', message: `远程停止录音失败: ${err.message}` });
+      }
     });
   }
 
@@ -125,13 +172,22 @@ class ToneSyncCore extends EventEmitter {
 
     this.studioOneStatus = await detectStudioOne();
     this._studioOnePollTimer = setInterval(async () => {
-      const next = await detectStudioOne();
-      if (
-        next.running !== this.studioOneStatus.running ||
-        next.windowTitle !== this.studioOneStatus.windowTitle
-      ) {
-        this.studioOneStatus = next;
-        this.emit('event', { type: 'studio-one-status', status: next });
+      if (this._studioOnePollInFlight || this._isShuttingDown) return;
+      this._studioOnePollInFlight = true;
+      try {
+        const next = await detectStudioOne();
+        if (
+          next.running !== this.studioOneStatus.running ||
+          next.windowTitle !== this.studioOneStatus.windowTitle ||
+          next.pid !== this.studioOneStatus.pid
+        ) {
+          this.studioOneStatus = next;
+          this.emit('event', { type: 'studio-one-status', status: next });
+        }
+      } catch {
+        // Ignore transient detection error
+      } finally {
+        this._studioOnePollInFlight = false;
       }
     }, 3500);
     if (this._studioOnePollTimer.unref) this._studioOnePollTimer.unref();
@@ -142,9 +198,15 @@ class ToneSyncCore extends EventEmitter {
   }
 
   async shutdown() {
+    this._isShuttingDown = true;
+    this._cancelCountdownWait();
     this.watcher.stop();
-    if (this._studioOnePollTimer) clearInterval(this._studioOnePollTimer);
+    if (this._studioOnePollTimer) {
+      clearInterval(this._studioOnePollTimer);
+      this._studioOnePollTimer = null;
+    }
     await this.lan.stop();
+    shutdownStudioOneWorker();
   }
 
   async getFullSnapshot() {
@@ -177,7 +239,7 @@ class ToneSyncCore extends EventEmitter {
   async updateSettings(patch) {
     const settings = this.store.updateSettings(patch);
     if (patch.preferredLanIp !== undefined) {
-      this.lan.setPreferredIp(patch.preferredLanIp);
+      await this.lan.setPreferredIp(patch.preferredLanIp);
     }
     this.watcher.configure({
       songDir: settings.studioOneSongDir,
@@ -419,38 +481,96 @@ class ToneSyncCore extends EventEmitter {
     return ensureIrWavFile(this.irCacheDir, { presetId, decaySec, preDelayMs });
   }
 
+  _cancelCountdownWait() {
+    if (this._countdownTimer) {
+      clearTimeout(this._countdownTimer);
+      this._countdownTimer = null;
+    }
+    if (this._countdownResolve) {
+      const resolve = this._countdownResolve;
+      this._countdownResolve = null;
+      resolve(false);
+    }
+  }
+
   async startSyncedRecording(origin = 'desktop') {
+    this._cancelCountdownWait();
+    const sessionId = ++this._recordingSessionId;
     const settings = this.store.getState().settings;
     this.isRecording = true;
-    const countdownSec = Number(settings.countdownSec) || 0;
+    const countdownSec = Math.max(0, Number(settings.countdownSec) || 0);
+    const countdownMs = countdownSec * 800;
+    this.recordingStartedAt = Date.now() + countdownMs;
+
+    // Warm up persistent Win32 helper during countdown so hotkey triggers without Add-Type jitter
+    warmStudioOneHelper().catch(() => {});
 
     // Broadcast to connected iPhone(s) first so countdown starts simultaneously
     this.lan.broadcast({
       type: 'sync_start',
+      sessionId,
       origin,
       countdownSec,
       syncBeep: Boolean(settings.syncBeepEnabled),
       serverTimeMs: Date.now(),
     });
 
-    if (countdownSec > 0) {
-      await new Promise((r) => setTimeout(r, countdownSec * 800));
+    if (countdownMs > 0) {
+      const completed = await new Promise((resolve) => {
+        this._countdownResolve = resolve;
+        this._countdownTimer = setTimeout(() => {
+          this._countdownTimer = null;
+          this._countdownResolve = null;
+          resolve(true);
+        }, countdownMs);
+      });
+      if (!completed || !this.isRecording || this._recordingSessionId !== sessionId) {
+        return {
+          isRecording: this.isRecording,
+          cancelled: true,
+          sessionId,
+          studioOne: { ok: false, reason: 'cancelled', message: '倒计时期间已取消联动录音' },
+        };
+      }
     }
 
+    if (!this.isRecording || this._recordingSessionId !== sessionId) {
+      return {
+        isRecording: this.isRecording,
+        cancelled: true,
+        sessionId,
+        studioOne: { ok: false, reason: 'cancelled', message: '联动录音已取消' },
+      };
+    }
+
+    this.recordingStartedAt = Date.now();
     const studioOneRes = await triggerStudioOneHotkey(settings.recordHotkey || 'numpad_multiply');
-    return { isRecording: true, studioOne: studioOneRes };
+    return { isRecording: this.isRecording, sessionId, studioOne: studioOneRes };
   }
 
   async stopSyncedRecording(origin = 'desktop') {
+    const wasInCountdown = Boolean(this._countdownTimer);
+    const sessionId = ++this._recordingSessionId;
+    this._cancelCountdownWait();
     const settings = this.store.getState().settings;
     this.isRecording = false;
+    this.recordingStartedAt = null;
     this.lan.broadcast({
       type: 'sync_stop',
+      sessionId,
       origin,
       serverTimeMs: Date.now(),
     });
+    if (wasInCountdown) {
+      return {
+        isRecording: false,
+        cancelledCountdown: true,
+        sessionId,
+        studioOne: { ok: true, skipped: true, message: '已在倒计时阶段取消联动录音' },
+      };
+    }
     const studioOneRes = await triggerStudioOneHotkey(settings.stopHotkey || 'space');
-    return { isRecording: false, studioOne: studioOneRes };
+    return { isRecording: false, sessionId, studioOne: studioOneRes };
   }
 
   async exportAlignedStems(takeId, options = {}) {
