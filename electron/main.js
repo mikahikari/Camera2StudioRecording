@@ -1,98 +1,88 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { ToneSyncCore } = require('../server/appCore');
 const { detectStudioOne } = require('../server/studioOne');
+const {
+  ALLOWED_AUDIO_SOURCE_MODES,
+  isPlainObject,
+  isUncPath,
+  normalizePathForCompare,
+  validateMediaFilePath,
+  sanitizeSettingsPatch,
+  sanitizeExportStemsOptions,
+  sanitizeExportVideoOptions,
+  resolveAllowedRevealPath,
+  isTrustedRendererUrl,
+  createLocalMediaRequestHandler,
+} = require('../server/security');
+
+const RENDERER_INDEX_PATH = path.resolve(__dirname, '..', 'renderer', 'index.html');
 
 let mainWindow = null;
 let core = null;
 let mediaServer = null;
 let mediaBaseUrl = '';
-const mediaToken = crypto.randomBytes(16).toString('hex');
+const mediaToken = crypto.randomBytes(32).toString('hex');
 
-const MIME_MAP = {
-  '.mp4': 'video/mp4',
-  '.mov': 'video/quicktime',
-  '.m4v': 'video/mp4',
-  '.webm': 'video/webm',
-  '.mkv': 'video/x-matroska',
-  '.wav': 'audio/wav',
-  '.aif': 'audio/aiff',
-  '.aiff': 'audio/aiff',
-  '.flac': 'audio/flac',
-  '.mp3': 'audio/mpeg',
-  '.m4a': 'audio/mp4',
-};
+const trustedDirs = new Set();
+const trustedIrFiles = new Set();
+
+function recordTrustedDir(dirPath) {
+  if (typeof dirPath === 'string' && dirPath.trim() && !isUncPath(dirPath)) {
+    trustedDirs.add(normalizePathForCompare(dirPath));
+  }
+}
+
+function recordTrustedIrFile(filePath) {
+  if (typeof filePath === 'string' && filePath.trim() && !isUncPath(filePath)) {
+    trustedIrFiles.add(normalizePathForCompare(filePath));
+  }
+}
+
+function seedTrustedPathsFromCore() {
+  if (!core) return;
+  const state = core.store.getState();
+  const settings = state?.settings || {};
+  recordTrustedDir(core.exportsDir);
+  recordTrustedDir(core.uploadsDir);
+  recordTrustedDir(settings.exportDir);
+  recordTrustedDir(settings.roundTripWatchDir);
+  recordTrustedDir(settings.studioOneSongDir);
+  for (const take of state?.takes || []) {
+    if (take?.fx?.customIrPath) {
+      recordTrustedIrFile(take.fx.customIrPath);
+    }
+  }
+}
+
+function assertTrustedSender(event) {
+  const frameUrl = event?.senderFrame?.url;
+  if (!isTrustedRendererUrl(frameUrl, RENDERER_INDEX_PATH)) {
+    throw new Error('拒绝来自未受信任帧的 IPC 调用');
+  }
+  if (mainWindow && !mainWindow.isDestroyed() && event.sender !== mainWindow.webContents) {
+    throw new Error('拒绝来自非主窗口的 IPC 调用');
+  }
+}
+
+function handleTrustedIpc(channel, handler) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    assertTrustedSender(event);
+    return handler(event, ...args);
+  });
+}
 
 function startLocalMediaServer() {
   return new Promise((resolve, reject) => {
-    mediaServer = http.createServer((req, res) => {
-      try {
-        const urlObj = new URL(req.url, 'http://127.0.0.1');
-        if (urlObj.searchParams.get('token') !== mediaToken) {
-          res.writeHead(403);
-          res.end('Forbidden');
-          return;
-        }
-
-        let targetPath = null;
-        if (urlObj.pathname === '/media') {
-          targetPath = urlObj.searchParams.get('path');
-        } else if (urlObj.pathname === '/reverb-ir') {
-          const presetId = urlObj.searchParams.get('preset') || 'plate';
-          const decaySec = Number(urlObj.searchParams.get('decay'));
-          const preDelayMs = Number(urlObj.searchParams.get('preDelay'));
-          const customIrPath = urlObj.searchParams.get('customPath') || null;
-          targetPath = core.getReverbIrFile({ presetId, decaySec, preDelayMs, customIrPath });
-        }
-
-        if (!targetPath || !fs.existsSync(targetPath)) {
-          res.writeHead(404);
-          res.end('Not found');
-          return;
-        }
-
-        const stat = fs.statSync(targetPath);
-        const ext = path.extname(targetPath).toLowerCase();
-        const contentType = MIME_MAP[ext] || 'application/octet-stream';
-        const range = req.headers.range;
-
-        if (range) {
-          const match = /bytes=(\d*)-(\d*)/.exec(range);
-          const start = match && match[1] ? parseInt(match[1], 10) : 0;
-          const end = match && match[2] ? Math.min(parseInt(match[2], 10), stat.size - 1) : stat.size - 1;
-          if (start >= stat.size || start > end) {
-            res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
-            res.end();
-            return;
-          }
-          res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': end - start + 1,
-            'Content-Type': contentType,
-            'Cache-Control': 'no-cache',
-            'Access-Control-Allow-Origin': '*',
-          });
-          fs.createReadStream(targetPath, { start, end }).pipe(res);
-        } else {
-          res.writeHead(200, {
-            'Content-Length': stat.size,
-            'Accept-Ranges': 'bytes',
-            'Content-Type': contentType,
-            'Cache-Control': 'no-cache',
-            'Access-Control-Allow-Origin': '*',
-          });
-          fs.createReadStream(targetPath).pipe(res);
-        }
-      } catch (err) {
-        res.writeHead(500);
-        res.end(err.message);
-      }
+    const handler = createLocalMediaRequestHandler({
+      core,
+      mediaToken,
+      trustedIrFiles,
     });
-
+    mediaServer = http.createServer(handler);
     mediaServer.on('error', reject);
     mediaServer.listen(0, '127.0.0.1', () => {
       const { port } = mediaServer.address();
@@ -108,142 +98,211 @@ function sendToRenderer(payload) {
   }
 }
 
+function assertStringOrNull(val, name) {
+  if (val !== null && val !== undefined && typeof val !== 'string') {
+    throw new Error(`${name} 必须是字符串`);
+  }
+}
+
 function registerIpc() {
-  ipcMain.handle('tonesync:bootstrap', async () => {
+  handleTrustedIpc('tonesync:bootstrap', async () => {
     const snap = await core.getFullSnapshot();
     return { ...snap, mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:update-settings', async (_ev, patch) => {
-    const snap = await core.updateSettings(patch);
+  handleTrustedIpc('tonesync:update-settings', async (_ev, patch) => {
+    const cleanPatch = sanitizeSettingsPatch(patch);
+    for (const dirKey of ['studioOneSongDir', 'roundTripWatchDir', 'exportDir']) {
+      if (Object.prototype.hasOwnProperty.call(cleanPatch, dirKey)) {
+        const nextDir = cleanPatch[dirKey];
+        if (nextDir && !trustedDirs.has(normalizePathForCompare(nextDir))) {
+          throw new Error(`不允许未经原生目录选择框授权的路径: ${dirKey}`);
+        }
+      }
+    }
+    const snap = await core.updateSettings(cleanPatch);
+    seedTrustedPathsFromCore();
     return { ...snap, mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:create-take', async (_ev, name) => {
+  handleTrustedIpc('tonesync:create-take', async (_ev, name) => {
+    assertStringOrNull(name, 'name');
     core.createTake(name);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:select-take', async (_ev, takeId) => {
+  handleTrustedIpc('tonesync:select-take', async (_ev, takeId) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
     core.selectTake(takeId);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:rename-take', async (_ev, takeId, name) => {
+  handleTrustedIpc('tonesync:rename-take', async (_ev, takeId, name) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    assertStringOrNull(name, 'name');
     core.renameTake(takeId, name);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:delete-take', async (_ev, takeId) => {
+  handleTrustedIpc('tonesync:delete-take', async (_ev, takeId) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
     core.deleteTake(takeId);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:pick-file', async (_ev, kind) => {
+  handleTrustedIpc('tonesync:pick-file', async (_ev, kind) => {
     const filterMap = {
       video: [{ name: '视频文件', extensions: ['mov', 'mp4', 'm4v', 'webm', 'mkv'] }],
       audio: [{ name: '音频文件', extensions: ['wav', 'aif', 'aiff', 'flac', 'mp3', 'm4a'] }],
       ir: [{ name: '卷积混响 IR (.wav)', extensions: ['wav'] }],
     };
+    if (!Object.prototype.hasOwnProperty.call(filterMap, kind)) {
+      throw new Error(`不支持的文件选择类型: ${String(kind)}`);
+    }
     const res = await dialog.showOpenDialog(mainWindow, {
       title: kind === 'video' ? '选择 iPhone 视频文件' : kind === 'ir' ? '选择混响脉冲响应 IR (.wav)' : '选择 Studio One 音频 WAV',
       properties: ['openFile'],
-      filters: filterMap[kind] || [{ name: '所有文件', extensions: ['*'] }],
+      filters: filterMap[kind],
     });
     if (res.canceled || !res.filePaths[0]) return null;
-    return res.filePaths[0];
+    const chosen = res.filePaths[0];
+    if (isUncPath(chosen)) {
+      throw new Error('不支持选择 UNC 网络路径文件');
+    }
+    if (kind === 'ir') {
+      recordTrustedIrFile(chosen);
+    }
+    return chosen;
   });
 
-  ipcMain.handle('tonesync:pick-directory', async (_ev, title) => {
+  handleTrustedIpc('tonesync:pick-directory', async (_ev, title) => {
+    assertStringOrNull(title, 'title');
     const res = await dialog.showOpenDialog(mainWindow, {
       title: title || '选择文件夹',
       properties: ['openDirectory'],
     });
     if (res.canceled || !res.filePaths[0]) return null;
-    return res.filePaths[0];
-  });
-
-  ipcMain.handle('tonesync:reveal-path', async (_ev, targetPath) => {
-    if (!targetPath) return false;
-    if (fs.existsSync(targetPath)) {
-      const st = fs.statSync(targetPath);
-      if (st.isDirectory()) {
-        await shell.openPath(targetPath);
-      } else {
-        shell.showItemInFolder(targetPath);
-      }
-      return true;
+    const chosen = res.filePaths[0];
+    if (isUncPath(chosen)) {
+      throw new Error('不支持选择 UNC 网络目录');
     }
-    return false;
+    recordTrustedDir(chosen);
+    return chosen;
   });
 
-  ipcMain.handle('tonesync:attach-video', async (_ev, filePath, takeId) => {
-    await core.attachVideo(filePath, takeId);
+  handleTrustedIpc('tonesync:reveal-path', async (_ev, targetPath) => {
+    if (!targetPath) return false;
+    const allowedRealPath = resolveAllowedRevealPath(core, targetPath, { trustedDirs });
+    if (!allowedRealPath) return false;
+    const st = fs.statSync(allowedRealPath);
+    if (st.isDirectory()) {
+      await shell.openPath(allowedRealPath);
+    } else {
+      shell.showItemInFolder(allowedRealPath);
+    }
+    return true;
+  });
+
+  handleTrustedIpc('tonesync:attach-video', async (_ev, filePath, takeId) => {
+    assertStringOrNull(takeId, 'takeId');
+    const safePath = validateMediaFilePath(filePath, 'video');
+    await core.attachVideo(safePath, takeId);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:attach-raw-audio', async (_ev, filePath, takeId) => {
-    await core.attachRawAudio(filePath, takeId);
+  handleTrustedIpc('tonesync:attach-raw-audio', async (_ev, filePath, takeId) => {
+    assertStringOrNull(takeId, 'takeId');
+    const safePath = validateMediaFilePath(filePath, 'audio');
+    await core.attachRawAudio(safePath, takeId);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:attach-processed-audio', async (_ev, filePath, takeId, mode) => {
-    await core.attachProcessedAudio(filePath, takeId, mode);
+  handleTrustedIpc('tonesync:attach-processed-audio', async (_ev, filePath, takeId, mode) => {
+    assertStringOrNull(takeId, 'takeId');
+    if (mode !== null && mode !== undefined && !ALLOWED_AUDIO_SOURCE_MODES.has(mode)) {
+      throw new Error(`无效的音频源模式: ${String(mode)}`);
+    }
+    const safePath = validateMediaFilePath(filePath, 'audio');
+    await core.attachProcessedAudio(safePath, takeId, mode);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:set-audio-source', async (_ev, takeId, mode) => {
+  handleTrustedIpc('tonesync:set-audio-source', async (_ev, takeId, mode) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    if (!ALLOWED_AUDIO_SOURCE_MODES.has(mode)) throw new Error(`无效的音频源模式: ${String(mode)}`);
     core.setActiveAudioSource(takeId, mode);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:auto-align', async (_ev, takeId) => {
+  handleTrustedIpc('tonesync:auto-align', async (_ev, takeId) => {
+    assertStringOrNull(takeId, 'takeId');
     await core.runAutoAlign(takeId);
     const snap = await core.getFullSnapshot();
     const waveforms = await core.getTakeWaveforms(snap.activeTakeId);
     return { ...snap, waveforms, mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:update-alignment', async (_ev, takeId, patch) => {
+  handleTrustedIpc('tonesync:update-alignment', async (_ev, takeId, patch) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    if (!isPlainObject(patch)) throw new Error('对齐参数必须是普通对象');
     core.updateAlignment(takeId, patch);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:get-waveforms', async (_ev, takeId) => {
+  handleTrustedIpc('tonesync:get-waveforms', async (_ev, takeId) => {
+    assertStringOrNull(takeId, 'takeId');
     return core.getTakeWaveforms(takeId);
   });
 
-  ipcMain.handle('tonesync:update-fx', async (_ev, takeId, fxPatch) => {
+  handleTrustedIpc('tonesync:update-fx', async (_ev, takeId, fxPatch) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    if (!isPlainObject(fxPatch)) throw new Error('效果器参数必须是普通对象');
+    if (
+      Object.prototype.hasOwnProperty.call(fxPatch, 'customIrPath') &&
+      fxPatch.customIrPath !== null &&
+      fxPatch.customIrPath !== ''
+    ) {
+      const safeIr = validateMediaFilePath(fxPatch.customIrPath, 'ir');
+      if (!trustedIrFiles.has(normalizePathForCompare(safeIr))) {
+        throw new Error('自定义 IR 必须通过系统文件选择框授权');
+      }
+    }
     core.updateFx(takeId, fxPatch);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:update-trim', async (_ev, takeId, trimPatch) => {
+  handleTrustedIpc('tonesync:update-trim', async (_ev, takeId, trimPatch) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    if (!isPlainObject(trimPatch)) throw new Error('裁切参数必须是普通对象');
     core.updateTrim(takeId, trimPatch);
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:start-recording', async () => {
+  handleTrustedIpc('tonesync:start-recording', async () => {
     return core.startSyncedRecording('desktop');
   });
 
-  ipcMain.handle('tonesync:stop-recording', async () => {
+  handleTrustedIpc('tonesync:stop-recording', async () => {
     return core.stopSyncedRecording('desktop');
   });
 
-  ipcMain.handle('tonesync:refresh-studio-one', async () => {
+  handleTrustedIpc('tonesync:refresh-studio-one', async () => {
     core.studioOneStatus = await detectStudioOne();
     return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
   });
 
-  ipcMain.handle('tonesync:export-stems', async (_ev, takeId, options) => {
-    const res = await core.exportAlignedStems(takeId, options);
+  handleTrustedIpc('tonesync:export-stems', async (_ev, takeId, options) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    const cleanOptions = sanitizeExportStemsOptions(options);
+    const res = await core.exportAlignedStems(takeId, cleanOptions);
     const snap = await core.getFullSnapshot();
     return { bundle: res.bundle, snapshot: { ...snap, mediaBaseUrl, mediaToken } };
   });
 
-  ipcMain.handle('tonesync:export-video', async (_ev, takeId, options) => {
-    const res = await core.exportFinalVideo(takeId, options, (pct) => {
+  handleTrustedIpc('tonesync:export-video', async (_ev, takeId, options) => {
+    if (typeof takeId !== 'string' || !takeId) throw new Error('无效的 takeId');
+    const cleanOptions = sanitizeExportVideoOptions(options);
+    const res = await core.exportFinalVideo(takeId, cleanOptions, (pct) => {
       sendToRenderer({ type: 'export-progress', progress: pct });
     });
     const snap = await core.getFullSnapshot();
@@ -264,17 +323,37 @@ async function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
 
-  await mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (!isTrustedRendererUrl(navigationUrl, RENDERER_INDEX_PATH)) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.on('will-redirect', (event, navigationUrl) => {
+    if (!isTrustedRendererUrl(navigationUrl, RENDERER_INDEX_PATH)) {
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  await mainWindow.loadFile(RENDERER_INDEX_PATH);
 }
 
 app.whenReady().then(async () => {
+  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+  session.defaultSession.setPermissionCheckHandler(() => false);
+
   core = new ToneSyncCore({ baseDir: path.join(__dirname, '..') });
   await startLocalMediaServer();
   await core.init();
+  seedTrustedPathsFromCore();
   core.on('event', (ev) => sendToRenderer(ev));
   registerIpc();
   await createWindow();
@@ -287,7 +366,11 @@ app.whenReady().then(async () => {
 app.on('before-quit', async () => {
   if (core) await core.shutdown();
   if (mediaServer) {
-    try { mediaServer.close(); } catch {}
+    try {
+      if (typeof mediaServer.closeIdleConnections === 'function') mediaServer.closeIdleConnections();
+      if (typeof mediaServer.closeAllConnections === 'function') mediaServer.closeAllConnections();
+      mediaServer.close();
+    } catch {}
   }
 });
 

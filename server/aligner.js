@@ -9,9 +9,18 @@
  *   - offsetMs < 0: Studio One audio started EARLIER than video (audio must be trimmed by |offsetMs|)
  */
 
+const MAX_FFT_SIZE = 1 << 27; // 134,217,728 — avoids signed 32-bit shift overflow and excessive allocations
+const MIN_VALID_AC_RMS = 3.16227766e-4; // -70 dBFS AC RMS threshold for rejecting silent / pure-DC tracks
+
 function nextPow2(n) {
+  if (!Number.isFinite(n) || n < 1) {
+    throw new RangeError(`无效的 FFT 长度: ${n}`);
+  }
+  if (n > MAX_FFT_SIZE) {
+    throw new RangeError(`FFT 长度 ${n} 超过安全上限 ${MAX_FFT_SIZE}`);
+  }
   let p = 1;
-  while (p < n) p <<= 1;
+  while (p < n) p *= 2;
   return p;
 }
 
@@ -25,8 +34,8 @@ function fftRadix2(re, im, inverse = false) {
 
   // Bit-reversal permutation
   for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) {
+    let bit = n >>> 1;
+    for (; j & bit; bit >>>= 1) {
       j ^= bit;
     }
     j ^= bit;
@@ -37,8 +46,8 @@ function fftRadix2(re, im, inverse = false) {
   }
 
   const sign = inverse ? 1 : -1;
-  for (let len = 2; len <= n; len <<= 1) {
-    const half = len >> 1;
+  for (let len = 2; len <= n; len *= 2) {
+    const half = len / 2;
     const angle = (sign * 2 * Math.PI) / len;
     const wStepRe = Math.cos(angle);
     const wStepIm = Math.sin(angle);
@@ -73,18 +82,69 @@ function fftRadix2(re, im, inverse = false) {
 }
 
 /**
+ * Validates that a PCM track has sufficient length, strictly finite samples (no NaN/Infinity),
+ * and meaningful mean-subtracted AC energy (rejects silence and pure DC bias tracks).
+ */
+function validateAudioTrack(pcm, trackLabel, sampleRate, minLengthError) {
+  if (!pcm || pcm.length < sampleRate * 0.25) {
+    throw new Error(minLengthError);
+  }
+  const len = pcm.length;
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    const x = pcm[i];
+    if (!Number.isFinite(x)) {
+      throw new Error(`${trackLabel}包含无效非有限采样值（NaN/Infinity），请检查音频文件是否损坏`);
+    }
+    sum += x;
+  }
+  const mean = sum / len;
+
+  // Measure both global AC energy and peak active-block AC RMS (250 ms blocks)
+  // so a short playing passage inside a long recording still passes, while silence or pure DC fails.
+  const blockLen = Math.max(1, Math.round(sampleRate * 0.25));
+  let maxBlockAcRms = 0;
+  let acPeak = 0;
+  for (let start = 0; start < len; start += blockLen) {
+    const end = Math.min(len, start + blockLen);
+    let blockSumSq = 0;
+    for (let i = start; i < end; i++) {
+      const ac = pcm[i] - mean;
+      const absAc = Math.abs(ac);
+      if (absAc > acPeak) acPeak = absAc;
+      blockSumSq += ac * ac;
+    }
+    const blockRms = Math.sqrt(blockSumSq / Math.max(1, end - start));
+    if (blockRms > maxBlockAcRms) maxBlockAcRms = blockRms;
+  }
+
+  if (maxBlockAcRms < MIN_VALID_AC_RMS || acPeak < MIN_VALID_AC_RMS) {
+    throw new Error(`${trackLabel}为静音或无有效音频信号（有效交流电平低于 -70 dBFS），请检查是否静音或核对录音输入源`);
+  }
+}
+
+/**
  * Simple 1st-order high-pass filter to strip low-frequency room rumble/HVAC hum
  * from iPhone reference audio while keeping guitar body and pick transients sharp.
+ * Initializes prevX = samples[0] so constant DC offsets produce zero turn-on step impulse.
  */
 function highPassFilter(samples, sampleRate, cutoffHz = 180) {
+  if (!samples || samples.length === 0) return new Float32Array(0);
   const rc = 1 / (2 * Math.PI * cutoffHz);
   const dt = 1 / sampleRate;
   const alpha = rc / (rc + dt);
   const out = new Float32Array(samples.length);
+  const first = samples[0];
+  if (!Number.isFinite(first)) {
+    throw new Error('音频信号包含无效非有限采样值（NaN/Infinity）');
+  }
   let prevY = 0;
-  let prevX = 0;
+  let prevX = first;
   for (let i = 0; i < samples.length; i++) {
     const x = samples[i];
+    if (!Number.isFinite(x)) {
+      throw new Error('音频信号包含无效非有限采样值（NaN/Infinity）');
+    }
     const y = alpha * (prevY + x - prevX);
     out[i] = y;
     prevY = y;
@@ -177,12 +237,33 @@ function buildOnsetEnvelope(samples, sampleRate, envRate = 500) {
 
 /**
  * FFT cross-correlation R[k] = sum_n v[n] * a[n - k].
- * Returns { bestLag, subSampleLag, confidence, peakValue, topPeaks }.
+ * Returns { bestLag, subSampleLag, confidence, peakValue, zScore, peakRatio, topPeaks }.
+ * Supports either symmetric maxLagSamples or asymmetric [minLagSamples, maxLagSamples] bounds.
+ * Reuses vRe/vIm in-place for cross-spectrum and IFFT to cut peak FFT memory by 1/3.
  * If gccPhat = true, applies PHAT spectral whitening (sharp sub-ms peak for coherent acoustics).
  */
-function crossCorrelate(vArr, aArr, { maxLagSamples = null, gccPhat = false, exclusionRadius = 40 } = {}) {
+function crossCorrelate(
+  vArr,
+  aArr,
+  {
+    minLagSamples = null,
+    maxLagSamples = null,
+    gccPhat = false,
+    exclusionRadius = 40,
+  } = {}
+) {
   const lenV = vArr.length;
   const lenA = aArr.length;
+  if (lenV === 0 || lenA === 0) {
+    return {
+      bestLag: 0,
+      subSampleLag: 0,
+      peakValue: 0,
+      zScore: 0,
+      peakRatio: 0,
+      topPeaks: [],
+    };
+  }
   const n = nextPow2(lenV + lenA - 1);
 
   const vRe = new Float64Array(n);
@@ -203,10 +284,8 @@ function crossCorrelate(vArr, aArr, { maxLagSamples = null, gccPhat = false, exc
   fftRadix2(vRe, vIm, false);
   fftRadix2(aRe, aIm, false);
 
-  const cRe = new Float64Array(n);
-  const cIm = new Float64Array(n);
+  // Reuse vRe / vIm in-place for cross-power spectrum V * conj(A) and inverse FFT
   for (let i = 0; i < n; i++) {
-    // V * conj(A)
     let re = vRe[i] * aRe[i] + vIm[i] * aIm[i];
     let im = vIm[i] * aRe[i] - vRe[i] * aIm[i];
     if (gccPhat) {
@@ -219,23 +298,53 @@ function crossCorrelate(vArr, aArr, { maxLagSamples = null, gccPhat = false, exc
         im = 0;
       }
     }
-    cRe[i] = re;
-    cIm[i] = im;
+    vRe[i] = re;
+    vIm[i] = im;
   }
 
-  fftRadix2(cRe, cIm, true);
+  fftRadix2(vRe, vIm, true);
 
-  // Valid lag range: -(lenA - 1) .. +(lenV - 1)
-  const minLag = Math.max(-(lenA - 1), maxLagSamples != null ? -maxLagSamples : -(lenA - 1));
-  const maxLag = Math.min(lenV - 1, maxLagSamples != null ? maxLagSamples : lenV - 1);
+  // Valid lag range: -(lenA - 1) .. +(lenV - 1), intersected with requested interval
+  const absMinLag = -(lenA - 1);
+  const absMaxLag = lenV - 1;
+  const reqMin = minLagSamples != null
+    ? Math.floor(minLagSamples)
+    : (maxLagSamples != null ? -Math.ceil(maxLagSamples) : absMinLag);
+  const reqMax = maxLagSamples != null ? Math.ceil(maxLagSamples) : absMaxLag;
+  const minLag = Math.max(absMinLag, reqMin);
+  const maxLag = Math.min(absMaxLag, reqMax);
+
+  if (minLag > maxLag) {
+    return {
+      bestLag: 0,
+      subSampleLag: 0,
+      peakValue: 0,
+      zScore: 0,
+      peakRatio: 0,
+      topPeaks: [],
+    };
+  }
 
   const sampleAtLag = (lag) => {
     const idx = lag >= 0 ? lag : n + lag;
-    return cRe[idx];
+    return vRe[idx];
   };
 
-  let bestLag = 0;
+  const interpolateConcavePeak = (lag, yC) => {
+    if (lag <= minLag || lag >= maxLag) return lag;
+    const yL = sampleAtLag(lag - 1);
+    const yR = sampleAtLag(lag + 1);
+    const denom = yL - 2 * yC + yR;
+    if (yC >= yL && yC >= yR && denom < -1e-12) {
+      const delta = Math.max(-0.5, Math.min(0.5, (0.5 * (yL - yR)) / denom));
+      return lag + delta;
+    }
+    return lag;
+  };
+
+  let bestLag = minLag <= 0 && maxLag >= 0 ? 0 : minLag;
   let bestVal = -Infinity;
+  let minVal = Infinity;
   let sum = 0;
   let sumSq = 0;
   let count = 0;
@@ -249,50 +358,60 @@ function crossCorrelate(vArr, aArr, { maxLagSamples = null, gccPhat = false, exc
       bestVal = val;
       bestLag = lag;
     }
+    if (val < minVal) {
+      minVal = val;
+    }
+  }
+
+  // Flat / zero correlation guard (prevents returning arbitrary -minLag on silent arrays)
+  if (!Number.isFinite(bestVal) || bestVal - minVal <= 1e-15) {
+    const neutralLag = minLag <= 0 && maxLag >= 0 ? 0 : Math.round((minLag + maxLag) / 2);
+    return {
+      bestLag: neutralLag,
+      subSampleLag: neutralLag,
+      peakValue: Number.isFinite(bestVal) ? bestVal : 0,
+      zScore: 0,
+      peakRatio: 0,
+      topPeaks: [],
+    };
   }
 
   const mean = sum / Math.max(1, count);
   const std = Math.sqrt(Math.max(1e-18, sumSq / Math.max(1, count) - mean * mean));
 
-  // Parabolic interpolation around bestLag for sub-sample precision
-  let subSampleLag = bestLag;
-  if (bestLag > minLag && bestLag < maxLag) {
-    const yL = sampleAtLag(bestLag - 1);
-    const yC = bestVal;
-    const yR = sampleAtLag(bestLag + 1);
-    const denom = yL - 2 * yC + yR;
-    if (Math.abs(denom) > 1e-12) {
-      const delta = Math.max(-0.5, Math.min(0.5, 0.5 * (yL - yR) / denom));
-      subSampleLag = bestLag + delta;
-    }
-  }
+  // Parabolic interpolation around bestLag (only when strictly concave-down local peak)
+  const subSampleLag = interpolateConcavePeak(bestLag, bestVal);
 
-  // Collect Top-K distinct peaks separated by at least exclusionRadius
+  // Collect Top-K distinct true local maxima separated by at least exclusionRadius
   const topPeaks = [];
   const kPeaks = 4;
+  const minPeakThreshold = mean + 1e-9 * std;
+
   for (let k = 0; k < kPeaks; k++) {
     let candLag = null;
     let candVal = -Infinity;
-    for (let lag = minLag; lag <= maxLag; lag++) {
+    for (let lag = minLag + 1; lag <= maxLag - 1; lag++) {
       if (topPeaks.some((p) => Math.abs(lag - p.bestLag) <= exclusionRadius)) continue;
       const val = sampleAtLag(lag);
-      if (val > candVal) {
+      if (val <= candVal || val <= minPeakThreshold) continue;
+      const yL = sampleAtLag(lag - 1);
+      const yR = sampleAtLag(lag + 1);
+      // Require genuine local maximum (rejects shoulder / slope points on wide peaks)
+      if (val >= yL && val >= yR && (val > yL || val > yR)) {
         candVal = val;
         candLag = lag;
       }
     }
-    if (candLag === null) break;
-    let subLag = candLag;
-    if (candLag > minLag && candLag < maxLag) {
-      const yL = sampleAtLag(candLag - 1);
-      const yC = candVal;
-      const yR = sampleAtLag(candLag + 1);
-      const denom = yL - 2 * yC + yR;
-      if (Math.abs(denom) > 1e-12) {
-        const delta = Math.max(-0.5, Math.min(0.5, (0.5 * (yL - yR)) / denom));
-        subLag = candLag + delta;
+    if (candLag === null) {
+      // Fallback for k === 0 if the global max sits on the search boundary (minLag / maxLag)
+      if (k === 0 && bestVal > minPeakThreshold) {
+        candLag = bestLag;
+        candVal = bestVal;
+      } else {
+        break;
       }
     }
+    const subLag = interpolateConcavePeak(candLag, candVal);
     topPeaks.push({
       bestLag: candLag,
       lag: subLag,
@@ -373,12 +492,8 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
   const sampleRate = options.sampleRate || 16000;
   const maxOffsetSec = options.maxOffsetSec || 120;
 
-  if (!videoPcm || videoPcm.length < sampleRate * 0.25) {
-    throw new Error('视频参考音轨过短或无有效音频，无法自动对齐');
-  }
-  if (!audioPcm || audioPcm.length < sampleRate * 0.25) {
-    throw new Error('Studio One 音频轨过短或为空，无法自动对齐');
-  }
+  validateAudioTrack(videoPcm, '视频参考音轨', sampleRate, '视频参考音轨过短或无有效音频，无法自动对齐');
+  validateAudioTrack(audioPcm, 'Studio One 音频轨', sampleRate, 'Studio One 音频轨过短或为空，无法自动对齐');
 
   // Stage 1: Wide-range hybrid onset envelope correlation (500 Hz -> 2 ms grid)
   const envV = buildOnsetEnvelope(videoPcm, sampleRate, 500);
@@ -391,18 +506,25 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
     exclusionRadius: Math.round(0.18 * envV.actualEnvRate),
   });
 
+  const computeRankScore = (z, ratio, m) => {
+    const cappedRatio = Math.min(3.5, Math.max(1, ratio));
+    const methodBoost = m === 'gcc_phat_16khz' ? 1.35 : m === 'onset_envelope_fine_4khz' ? 1.1 : 1.0;
+    return z * cappedRatio * methodBoost;
+  };
+
   const coarseOffsetMs = (coarse.subSampleLag / envV.actualEnvRate) * 1000;
   let finalOffsetMs = coarseOffsetMs;
   let method = 'onset_envelope_coarse';
   let fineZScore = coarse.zScore;
   let bestPeakRatio = coarse.peakRatio;
-  let bestCandidateRankScore = coarse.zScore * Math.min(3, Math.max(1, coarse.peakRatio));
+  let bestCandidateRankScore = computeRankScore(coarse.zScore, coarse.peakRatio, 'onset_envelope_coarse');
 
   // Stage 2: Sub-millisecond fine refinement evaluating top coarse candidates
   // (also resolves repeating guitar riffs where Stage 1 has multiple competing peaks!)
   const candidates = (coarse.topPeaks && coarse.topPeaks.length > 0 ? coarse.topPeaks : [{ lag: coarse.subSampleLag, zScore: coarse.zScore }]).slice(0, 3);
 
-  for (const cand of candidates) {
+  for (let candIdx = 0; candIdx < candidates.length; candIdx++) {
+    const cand = candidates[candIdx];
     const candCoarseMs = (cand.lag / envV.actualEnvRate) * 1000;
     const active = selectActiveOverlapWindow(videoPcm, audioPcm, sampleRate, candCoarseMs, 10);
     if (!active || active.vSlice.length <= sampleRate * 0.5 || active.aSlice.length <= sampleRate * 0.5) {
@@ -414,14 +536,21 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
 
     let candOffsetMs = candCoarseMs;
     let candMethod = 'onset_envelope_coarse';
-    let candZ = cand.zScore || coarse.zScore;
-    let candRatio = coarse.peakRatio;
+    let candZ = Number.isFinite(cand.zScore) ? cand.zScore : coarse.zScore;
+    // Only the primary coarse peak owns coarse.peakRatio; secondary candidates derive their own relative ratio
+    let candRatio = candIdx === 0
+      ? coarse.peakRatio
+      : (coarse.zScore > 1e-6 ? Math.max(0.5, candZ / coarse.zScore) : 1.0);
+    let refined = false;
 
-    // 2A: Fine 4000 Hz onset envelope refinement (0.25 ms grid, distortion-immune)
+    // 2A: Fine 4000 Hz onset envelope refinement centered strictly on expectedSliceLagSamples ± 120 ms
     const fineEnvV = buildOnsetEnvelope(active.vSlice, sampleRate, 4000);
     const fineEnvA = buildOnsetEnvelope(active.aSlice, sampleRate, 4000);
+    const expectedEnvLag = (expectedSliceLagSamples / sampleRate) * fineEnvV.actualEnvRate;
+    const envSearchRadius = Math.round((searchRadiusMs / 1000) * fineEnvV.actualEnvRate);
     const envCorr = crossCorrelate(fineEnvV.envelope, fineEnvA.envelope, {
-      maxLagSamples: Math.round(0.45 * fineEnvV.actualEnvRate),
+      minLagSamples: Math.floor(expectedEnvLag - envSearchRadius),
+      maxLagSamples: Math.ceil(expectedEnvLag + envSearchRadius),
       gccPhat: false,
       exclusionRadius: Math.round(0.03 * fineEnvV.actualEnvRate),
     });
@@ -429,17 +558,20 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
     const envOffsetMs = (envOffsetSamples / sampleRate) * 1000;
 
     if (Math.abs(envOffsetMs - candCoarseMs) <= searchRadiusMs && envCorr.zScore >= 4.0) {
+      refined = true;
       candOffsetMs = envOffsetMs;
       candMethod = 'onset_envelope_fine_4khz';
       candZ = Math.max(candZ, envCorr.zScore);
       candRatio = Math.max(candRatio, envCorr.peakRatio);
     }
 
-    // 2B: Full-rate 16 kHz GCC-PHAT refinement (0.0625 ms grid — locks onto true acoustic phase when present)
+    // 2B: Full-rate 16 kHz GCC-PHAT refinement centered strictly on expectedSliceLagSamples ± 120 ms
     const hpV = highPassFilter(active.vSlice, sampleRate, 200);
     const hpA = highPassFilter(active.aSlice, sampleRate, 200);
+    const phatSearchRadius = Math.round((searchRadiusMs / 1000) * sampleRate);
     const phatCorr = crossCorrelate(hpV, hpA, {
-      maxLagSamples: Math.round(0.45 * sampleRate),
+      minLagSamples: expectedSliceLagSamples - phatSearchRadius,
+      maxLagSamples: expectedSliceLagSamples + phatSearchRadius,
       gccPhat: true,
       exclusionRadius: Math.round(0.015 * sampleRate),
     });
@@ -447,19 +579,27 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
     const phatOffsetMs = (phatOffsetSamples / sampleRate) * 1000;
 
     const deltaFromBase = Math.abs(phatOffsetMs - candOffsetMs);
+    const agreesWithFineEnv = Math.abs(phatOffsetMs - envOffsetMs) <= 25 && envCorr.zScore >= 3.0;
+    const strongUnambiguousPhat = phatCorr.zScore >= 15.0 && phatCorr.peakRatio >= 2.0;
     if (
-      deltaFromBase <= 45 &&
+      (deltaFromBase <= 45 || agreesWithFineEnv || strongUnambiguousPhat) &&
       phatCorr.zScore >= 7.5 &&
       phatCorr.peakRatio >= 1.35 &&
-      Math.abs(phatCorr.bestLag - expectedSliceLagSamples) <= Math.round(0.12 * sampleRate)
+      Math.abs(phatCorr.bestLag - expectedSliceLagSamples) <= phatSearchRadius
     ) {
+      refined = true;
       candOffsetMs = phatOffsetMs;
       candMethod = 'gcc_phat_16khz';
       candZ = Math.max(candZ, phatCorr.zScore);
       candRatio = Math.max(candRatio, phatCorr.peakRatio);
     }
 
-    const rankScore = candZ * Math.min(4, Math.max(1, candRatio)) * (candMethod === 'gcc_phat_16khz' ? 1.35 : 1.0);
+    // Secondary candidates may only displace the primary coarse peak if they pass Stage 2 refinement
+    if (candIdx > 0 && !refined) {
+      continue;
+    }
+
+    const rankScore = computeRankScore(candZ, candRatio, candMethod);
     if (rankScore > bestCandidateRankScore) {
       bestCandidateRankScore = rankScore;
       finalOffsetMs = candOffsetMs;
@@ -508,7 +648,9 @@ function computeWaveformPeaks(pcm, bucketCount = 1200) {
     const end = Math.min(pcm.length, Math.floor((i + 1) * step) || start + 1);
     let maxAbs = 0;
     for (let j = start; j < end; j++) {
-      const v = Math.abs(pcm[j]);
+      const sample = pcm[j];
+      if (!Number.isFinite(sample)) continue;
+      const v = Math.abs(sample);
       if (v > maxAbs) maxAbs = v;
     }
     peaks[i] = maxAbs;
@@ -523,7 +665,9 @@ function computeWaveformPeaks(pcm, bucketCount = 1200) {
 }
 
 module.exports = {
+  nextPow2,
   fftRadix2,
+  highPassFilter,
   buildOnsetEnvelope,
   crossCorrelate,
   alignAudioTracks,

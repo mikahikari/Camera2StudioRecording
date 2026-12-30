@@ -19,12 +19,15 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Syntax check core modules
+      - name: Syntax check all JavaScript and test modules
         run: |
           node --check electron/main.js
           node --check electron/preload.js
+          node --check renderer/app.js
+          node --check renderer/audioEngine.js
+          node --check renderer/waveformCanvas.js
           node --check server/aligner.js
           node --check server/appCore.js
           node --check server/ffmpeg.js
@@ -32,8 +35,30 @@ jobs:
           node --check server/mobilePage.js
           node --check server/projectStore.js
           node --check server/reverbIr.js
+          node --check server/security.js
           node --check server/standalone.js
           node --check server/studioOne.js
+          node --check tests/verify.mjs
+          node --check tests/regression-solver-1.mjs
+          node --check tests/regression-solver-2.mjs
+          node --check tests/regression-solver-3.mjs
+          node --check tests/regression-solver-4.mjs
+          node --check tests/regression-solver-5.mjs
 
       - name: Run end-to-end verification suite
         run: npm test
+
+      - name: Run security regression tests (Issues #10, #11, #12)
+        run: node tests/regression-solver-1.mjs
+
+      - name: Run audio, DSP & reverb regression tests (Issues #7, #8, #9)
+        run: node tests/regression-solver-2.mjs
+
+      - name: Run FFmpeg, round-trip & ProjectStore regression tests (Issues #3, #5, #6)
+        run: node tests/regression-solver-3.mjs
+
+      - name: Run Studio One, LAN TLS/WS & mobile companion regression tests (Issues #13, #14, #15)
+        run: node tests/regression-solver-4.mjs
+
+      - name: Run frontend and preload regression tests (Issues #1, #2, #4)
+        run: node tests/regression-solver-5.mjs

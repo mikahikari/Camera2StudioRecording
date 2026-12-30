@@ -3,12 +3,30 @@
  * Enables browser preview/testing and fallback browser usage without Electron.
  */
 const http = require('http');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { ToneSyncCore } = require('./appCore');
 const { detectStudioOne } = require('./studioOne');
+const {
+  ALLOWED_AUDIO_SOURCE_MODES,
+  isPlainObject,
+  timingSafeTokenEqual,
+  isPathInsideDir,
+  validateMediaFilePath,
+  sanitizeSettingsPatch,
+  sanitizeExportStemsOptions,
+  sanitizeExportVideoOptions,
+  parseQueryNumber,
+  resolveAllowedMediaPath,
+  resolveAllowedIrPathAsync,
+  parseCookies,
+  isLoopbackHostHeader,
+  isLoopbackOrigin,
+  streamSafeMediaFile,
+} = require('./security');
 
-const MIME = {
+const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -16,152 +34,404 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.mp4': 'video/mp4',
   '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
   '.wav': 'audio/wav',
-};
+  '.aif': 'audio/aiff',
+  '.aiff': 'audio/aiff',
+  '.flac': 'audio/flac',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+});
 
-function readBodyJson(req) {
+const MAX_JSON_BODY_BYTES = 1024 * 1024; // 1 MiB
+const SESSION_COOKIE_NAME = 'tonesync_session';
+
+const SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+});
+
+function createHttpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+function readBodyJson(req, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      const raw = Buffer.concat(chunks).toString('utf8');
-      if (!raw) return resolve({});
-      try { resolve(JSON.parse(raw)); } catch (err) { reject(err); }
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        req.resume();
+        fail(createHttpError(413, '请求体超出最大体积限制 (1 MB)'));
+        return;
+      }
+      chunks.push(chunk);
     });
-    req.on('error', reject);
+
+    req.on('end', () => {
+      if (settled) return;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) {
+        settled = true;
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        settled = true;
+        resolve(parsed);
+      } catch {
+        fail(createHttpError(400, '请求正文不是合法的 JSON'));
+      }
+    });
+
+    req.on('error', (err) => fail(err));
   });
 }
 
-function streamFile(req, res, targetPath) {
-  if (!targetPath || !fs.existsSync(targetPath)) {
-    res.writeHead(404);
-    res.end('Not found');
-    return;
+function extractExplicitToken(req, urlObj = null) {
+  const headerToken = req.headers['x-tonesync-token'];
+  if (typeof headerToken === 'string' && headerToken) return headerToken;
+
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+    const bearer = auth.slice(7).trim();
+    if (bearer) return bearer;
   }
-  const stat = fs.statSync(targetPath);
-  const ext = path.extname(targetPath).toLowerCase();
-  const ct = MIME[ext] || 'application/octet-stream';
-  const range = req.headers.range;
-  if (range) {
-    const m = /bytes=(\d*)-(\d*)/.exec(range);
-    const start = m && m[1] ? parseInt(m[1], 10) : 0;
-    const end = m && m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-      'Accept-Ranges': 'bytes',
-      'Content-Length': end - start + 1,
-      'Content-Type': ct,
-    });
-    fs.createReadStream(targetPath, { start, end }).pipe(res);
-  } else {
-    res.writeHead(200, { 'Content-Length': stat.size, 'Accept-Ranges': 'bytes', 'Content-Type': ct });
-    fs.createReadStream(targetPath).pipe(res);
+
+  if (urlObj) {
+    const qToken = urlObj.searchParams.get('token');
+    if (qToken) return qToken;
   }
+
+  return null;
 }
 
-async function startStandaloneServer({ port = 38480, baseDir = path.join(__dirname, '..') } = {}) {
-  const core = new ToneSyncCore({ baseDir });
+function extractSessionToken(req, urlObj = null, { allowCookie = true, allowQuery = true } = {}) {
+  const explicit = extractExplicitToken(req, allowQuery ? urlObj : null);
+  if (explicit) return explicit;
+  if (allowCookie) {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) return cookies[SESSION_COOKIE_NAME];
+  }
+  return null;
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  if (res.headersSent) return;
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...SECURITY_HEADERS,
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function startStandaloneServer({
+  port = 38480,
+  baseDir = path.join(__dirname, '..'),
+  httpPort = 38470,
+  httpsPort = 38471,
+  maxBodyBytes = MAX_JSON_BODY_BYTES,
+} = {}) {
+  const core = new ToneSyncCore({ baseDir, httpPort, httpsPort });
   await core.init();
-  const rendererDir = path.join(baseDir, 'renderer');
+  const rendererDir = path.resolve(baseDir, 'renderer');
+  const sessionToken = crypto.randomBytes(32).toString('hex');
 
   const server = http.createServer(async (req, res) => {
-    const urlObj = new URL(req.url, `http://127.0.0.1:${port}`);
-    const p = urlObj.pathname;
-
     try {
-      if (req.method === 'GET' && p === '/media') {
-        streamFile(req, res, urlObj.searchParams.get('path'));
+      const actualPort = server.address()?.port || port;
+
+      if (!isLoopbackHostHeader(req.headers.host, actualPort)) {
+        sendJson(res, 403, { error: 'Forbidden host' });
         return;
       }
+
+      let urlObj;
+      try {
+        urlObj = new URL(req.url, `http://127.0.0.1:${actualPort}`);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid request URL' });
+        return;
+      }
+
+      const p = urlObj.pathname;
+      const origin = req.headers.origin;
+      const secFetchSite = req.headers['sec-fetch-site'];
+
+      // Reject cross-origin Origin or Sec-Fetch-Site headers on API/media endpoints
+      const isCrossSiteOrigin = () => {
+        if (origin !== undefined && !isLoopbackOrigin(origin, actualPort)) return true;
+        if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') return true;
+        return false;
+      };
+
+      if (req.method === 'GET' && p === '/media') {
+        if (isCrossSiteOrigin()) {
+          sendJson(res, 403, { error: 'Cross-origin request forbidden' });
+          return;
+        }
+        const token = extractSessionToken(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!timingSafeTokenEqual(token, sessionToken)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const targetPath = resolveAllowedMediaPath(core, urlObj.searchParams.get('path'));
+        if (!targetPath) {
+          sendJson(res, 403, { error: 'Forbidden media path' });
+          return;
+        }
+        streamSafeMediaFile(req, res, targetPath, { mimeMap: MIME, extraHeaders: SECURITY_HEADERS });
+        return;
+      }
+
       if (req.method === 'GET' && p === '/reverb-ir') {
-        const filePath = core.getReverbIrFile({
+        if (isCrossSiteOrigin()) {
+          sendJson(res, 403, { error: 'Cross-origin request forbidden' });
+          return;
+        }
+        const token = extractSessionToken(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!timingSafeTokenEqual(token, sessionToken)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const resolved = await resolveAllowedIrPathAsync(core, {
           presetId: urlObj.searchParams.get('preset') || 'plate',
-          decaySec: Number(urlObj.searchParams.get('decay')),
-          preDelayMs: Number(urlObj.searchParams.get('preDelay')),
+          decaySec: parseQueryNumber(urlObj.searchParams.get('decay')),
+          preDelayMs: parseQueryNumber(urlObj.searchParams.get('preDelay')),
           customIrPath: urlObj.searchParams.get('customPath') || null,
         });
-        streamFile(req, res, filePath);
+        if (!resolved.allowed) {
+          sendJson(res, 403, { error: 'Forbidden IR path' });
+          return;
+        }
+        if (!resolved.path) {
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
+        streamSafeMediaFile(req, res, resolved.path, { mimeMap: MIME, extraHeaders: SECURITY_HEADERS });
         return;
       }
+
       if (req.method === 'GET' && p === '/api/bootstrap') {
+        if (isCrossSiteOrigin()) {
+          sendJson(res, 403, { error: 'Cross-origin request forbidden' });
+          return;
+        }
+        const token = extractSessionToken(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!timingSafeTokenEqual(token, sessionToken)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
         const snap = await core.getFullSnapshot();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ...snap, mediaBaseUrl: `http://127.0.0.1:${server.address().port}`, mediaToken: 'local' }));
+        sendJson(res, 200, {
+          ...snap,
+          mediaBaseUrl: `http://127.0.0.1:${actualPort}`,
+          mediaToken: sessionToken,
+        });
         return;
       }
+
       if (req.method === 'POST' && p.startsWith('/api/')) {
-        const body = await readBodyJson(req);
+        if (isCrossSiteOrigin()) {
+          sendJson(res, 403, { error: 'Cross-origin POST forbidden' });
+          return;
+        }
+
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        if (!contentType.startsWith('application/json')) {
+          sendJson(res, 415, { error: 'Content-Type 必须为 application/json' });
+          return;
+        }
+
+        // POST endpoints require explicit header token (never cookie alone) to prevent CSRF
+        const token = extractSessionToken(req, urlObj, { allowCookie: false, allowQuery: false });
+        if (!timingSafeTokenEqual(token, sessionToken)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+
+        const body = await readBodyJson(req, maxBodyBytes);
+        if (!isPlainObject(body)) {
+          sendJson(res, 400, { error: 'JSON 请求体必须是对象' });
+          return;
+        }
+
         let result = null;
-        if (p === '/api/update-settings') result = await core.updateSettings(body);
-        else if (p === '/api/create-take') { core.createTake(body.name); result = await core.getFullSnapshot(); }
-        else if (p === '/api/select-take') { core.selectTake(body.takeId); result = await core.getFullSnapshot(); }
-        else if (p === '/api/rename-take') { core.renameTake(body.takeId, body.name); result = await core.getFullSnapshot(); }
-        else if (p === '/api/delete-take') { core.deleteTake(body.takeId); result = await core.getFullSnapshot(); }
-        else if (p === '/api/attach-video') { await core.attachVideo(body.filePath, body.takeId); result = await core.getFullSnapshot(); }
-        else if (p === '/api/attach-raw-audio') { await core.attachRawAudio(body.filePath, body.takeId); result = await core.getFullSnapshot(); }
-        else if (p === '/api/attach-processed-audio') { await core.attachProcessedAudio(body.filePath, body.takeId, body.mode); result = await core.getFullSnapshot(); }
-        else if (p === '/api/set-audio-source') { core.setActiveAudioSource(body.takeId, body.mode); result = await core.getFullSnapshot(); }
-        else if (p === '/api/auto-align') {
+        if (p === '/api/update-settings') {
+          const cleanPatch = sanitizeSettingsPatch(body);
+          for (const dirKey of ['roundTripWatchDir', 'exportDir']) {
+            if (Object.prototype.hasOwnProperty.call(cleanPatch, dirKey)) {
+              if (!isPathInsideDir(cleanPatch[dirKey], core.baseDir)) {
+                throw createHttpError(403, `独立服务模式禁止将 ${dirKey} 设置在工作区目录之外`);
+              }
+            }
+          }
+          if (
+            Object.prototype.hasOwnProperty.call(cleanPatch, 'studioOneSongDir') &&
+            cleanPatch.studioOneSongDir &&
+            (!fs.existsSync(cleanPatch.studioOneSongDir) || !fs.statSync(cleanPatch.studioOneSongDir).isDirectory())
+          ) {
+            throw createHttpError(400, 'studioOneSongDir 必须是已存在的本地目录');
+          }
+          result = await core.updateSettings(cleanPatch);
+        } else if (p === '/api/create-take') {
+          core.createTake(body.name);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/select-take') {
+          core.selectTake(body.takeId);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/rename-take') {
+          core.renameTake(body.takeId, body.name);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/delete-take') {
+          core.deleteTake(body.takeId);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/attach-video') {
+          const safePath = validateMediaFilePath(body.filePath, 'video');
+          await core.attachVideo(safePath, body.takeId);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/attach-raw-audio') {
+          const safePath = validateMediaFilePath(body.filePath, 'audio');
+          await core.attachRawAudio(safePath, body.takeId);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/attach-processed-audio') {
+          if (body.mode !== null && body.mode !== undefined && !ALLOWED_AUDIO_SOURCE_MODES.has(body.mode)) {
+            throw createHttpError(400, `无效的音频源模式: ${String(body.mode)}`);
+          }
+          const safePath = validateMediaFilePath(body.filePath, 'audio');
+          await core.attachProcessedAudio(safePath, body.takeId, body.mode);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/set-audio-source') {
+          core.setActiveAudioSource(body.takeId, body.mode);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/auto-align') {
           await core.runAutoAlign(body.takeId);
           const snap = await core.getFullSnapshot();
           const waveforms = await core.getTakeWaveforms(snap.activeTakeId);
           result = { ...snap, waveforms };
-        }
-        else if (p === '/api/update-alignment') { core.updateAlignment(body.takeId, body.patch); result = await core.getFullSnapshot(); }
-        else if (p === '/api/get-waveforms') { result = await core.getTakeWaveforms(body.takeId); }
-        else if (p === '/api/update-fx') { core.updateFx(body.takeId, body.fxPatch); result = await core.getFullSnapshot(); }
-        else if (p === '/api/update-trim') { core.updateTrim(body.takeId, body.trimPatch); result = await core.getFullSnapshot(); }
-        else if (p === '/api/start-recording') { result = await core.startSyncedRecording('desktop'); }
-        else if (p === '/api/stop-recording') { result = await core.stopSyncedRecording('desktop'); }
-        else if (p === '/api/refresh-studio-one') { core.studioOneStatus = await detectStudioOne(); result = await core.getFullSnapshot(); }
-        else if (p === '/api/export-stems') {
-          const r = await core.exportAlignedStems(body.takeId, body.options);
+        } else if (p === '/api/update-alignment') {
+          if (!isPlainObject(body.patch)) throw createHttpError(400, '对齐参数必须是对象');
+          core.updateAlignment(body.takeId, body.patch);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/get-waveforms') {
+          result = await core.getTakeWaveforms(body.takeId);
+        } else if (p === '/api/update-fx') {
+          if (!isPlainObject(body.fxPatch)) throw createHttpError(400, '效果器参数必须是对象');
+          core.updateFx(body.takeId, body.fxPatch);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/update-trim') {
+          if (!isPlainObject(body.trimPatch)) throw createHttpError(400, '裁切参数必须是对象');
+          core.updateTrim(body.takeId, body.trimPatch);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/start-recording') {
+          result = await core.startSyncedRecording('desktop');
+        } else if (p === '/api/stop-recording') {
+          result = await core.stopSyncedRecording('desktop');
+        } else if (p === '/api/refresh-studio-one') {
+          core.studioOneStatus = await detectStudioOne();
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/export-stems') {
+          const cleanOptions = sanitizeExportStemsOptions(body.options);
+          const r = await core.exportAlignedStems(body.takeId, cleanOptions);
           result = { bundle: r.bundle, snapshot: await core.getFullSnapshot() };
-        }
-        else if (p === '/api/export-video') {
-          const r = await core.exportFinalVideo(body.takeId, body.options);
+        } else if (p === '/api/export-video') {
+          const cleanOptions = sanitizeExportVideoOptions(body.options);
+          const r = await core.exportFinalVideo(body.takeId, cleanOptions);
           result = { exportRecord: r.exportRecord, snapshot: await core.getFullSnapshot() };
-        }
-        else {
-          res.writeHead(404);
-          res.end(JSON.stringify({ error: 'Unknown endpoint' }));
+        } else {
+          sendJson(res, 404, { error: 'Unknown endpoint' });
           return;
         }
-        const mediaBaseUrl = `http://127.0.0.1:${server.address().port}`;
+
+        const mediaBaseUrl = `http://127.0.0.1:${actualPort}`;
         if (result && typeof result === 'object' && 'activeTake' in result) {
-          result = { ...result, mediaBaseUrl, mediaToken: 'local' };
+          result = { ...result, mediaBaseUrl, mediaToken: sessionToken };
         } else if (result && result.snapshot) {
-          result.snapshot = { ...result.snapshot, mediaBaseUrl, mediaToken: 'local' };
+          result.snapshot = { ...result.snapshot, mediaBaseUrl, mediaToken: sessionToken };
         }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(result));
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { error: 'Method Not Allowed' });
         return;
       }
 
       // Static renderer assets
-      const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
-      const full = path.join(rendererDir, rel);
-      if (full.startsWith(rendererDir) && fs.existsSync(full) && fs.statSync(full).isFile()) {
-        streamFile(req, res, full);
+      let decodedPath;
+      try {
+        decodedPath = decodeURIComponent(p);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid path encoding' });
         return;
       }
-      res.writeHead(404);
-      res.end('Not found');
+      if (decodedPath.includes('\0')) {
+        sendJson(res, 400, { error: 'Invalid path' });
+        return;
+      }
+
+      const rel = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+      const full = path.resolve(rendererDir, rel);
+      if (isPathInsideDir(full, rendererDir) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+        const extraHeaders = { ...SECURITY_HEADERS };
+        const qToken = urlObj.searchParams.get('token');
+        if (decodedPath === '/' && timingSafeTokenEqual(qToken, sessionToken)) {
+          extraHeaders['Set-Cookie'] = `${SESSION_COOKIE_NAME}=${encodeURIComponent(sessionToken)}; HttpOnly; SameSite=Strict; Path=/`;
+        }
+        streamSafeMediaFile(req, res, full, { mimeMap: MIME, extraHeaders });
+        return;
+      }
+
+      if (!res.headersSent) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS });
+        res.end('Not found');
+      }
     } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err.message }));
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
+      if (!res.headersSent) {
+        const extraHeaders = status === 413 ? { Connection: 'close' } : {};
+        sendJson(res, status, { error: err?.message || 'Internal Server Error' }, extraHeaders);
+      } else {
+        res.destroy();
+      }
     }
   });
 
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   const actualPort = server.address().port;
-  return { server, core, url: `http://127.0.0.1:${actualPort}` };
+  const url = `http://127.0.0.1:${actualPort}`;
+  return {
+    server,
+    core,
+    url,
+    sessionToken,
+    authenticatedUrl: `${url}/?token=${encodeURIComponent(sessionToken)}`,
+  };
 }
 
 if (require.main === module) {
-  startStandaloneServer().then(({ url }) => {
-    console.log(`ToneSync Studio standalone preview listening at ${url}`);
+  startStandaloneServer().then(({ authenticatedUrl }) => {
+    console.log(`ToneSync Studio standalone preview listening at ${authenticatedUrl}`);
   });
 }
 
-module.exports = { startStandaloneServer };
+module.exports = { startStandaloneServer, readBodyJson };
