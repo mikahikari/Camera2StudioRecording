@@ -5,19 +5,38 @@ import { WaveformDeck } from './waveformCanvas.js';
 function createApiBridge() {
   if (window.toneSyncApi) return window.toneSyncApi;
 
+  const urlParams = new URLSearchParams(window.location.search);
+  let apiToken = urlParams.get('token') || '';
+  if (apiToken && window.history?.replaceState) {
+    urlParams.delete('token');
+    const cleanQuery = urlParams.toString();
+    const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ''}${window.location.hash}`;
+    window.history.replaceState(null, '', cleanUrl);
+  }
+
+  const authHeaders = (extra = {}) => (apiToken ? { ...extra, 'X-ToneSync-Token': apiToken } : { ...extra });
+
   const post = async (endpoint, body = {}) => {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (data?.mediaToken) apiToken = data.mediaToken;
+    else if (data?.snapshot?.mediaToken) apiToken = data.snapshot.mediaToken;
     return data;
   };
 
   return {
-    getBootstrap: async () => (await fetch('/api/bootstrap')).json(),
+    getBootstrap: async () => {
+      const res = await fetch('/api/bootstrap', { headers: authHeaders() });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data?.mediaToken) apiToken = data.mediaToken;
+      return data;
+    },
     updateSettings: (patch) => post('/api/update-settings', patch),
     createTake: (name) => post('/api/create-take', { name }),
     selectTake: (takeId) => post('/api/select-take', { takeId }),

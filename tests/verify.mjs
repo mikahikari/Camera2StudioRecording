@@ -261,9 +261,11 @@ async function runTests() {
     const snap = await core.getFullSnapshot();
     assert.ok(snap.lan.qrHttpSvg.includes('<svg'), 'HTTP QR SVG must render');
     assert.ok(snap.lan.qrHttpsSvg.includes('<svg'), 'HTTPS QR SVG must render');
+    assert.ok(snap.lan.pairingToken && snap.lan.pairingToken.length >= 24, 'LAN pairingToken must be present');
+    const lanTokenParam = encodeURIComponent(snap.lan.pairingToken);
 
     const httpHtml = await new Promise((resolve, reject) => {
-      http.get(`http://127.0.0.1:${snap.lan.httpPort}/`, (res) => {
+      http.get(`http://127.0.0.1:${snap.lan.httpPort}/?token=${lanTokenParam}`, (res) => {
         let data = '';
         res.on('data', (c) => (data += c));
         res.on('end', () => resolve({ status: res.statusCode, data }));
@@ -274,7 +276,7 @@ async function runTests() {
 
     const httpsHealth = await new Promise((resolve, reject) => {
       https.get(
-        `https://127.0.0.1:${snap.lan.httpsPort}/api/health`,
+        `https://127.0.0.1:${snap.lan.httpsPort}/api/health?token=${lanTokenParam}`,
         { rejectUnauthorized: false },
         (res) => {
           let data = '';
@@ -286,8 +288,10 @@ async function runTests() {
     assert.equal(httpsHealth.status, 200);
     assert.equal(httpsHealth.data.ok, true);
 
-    // WebSocket bidirectional sync check
-    const ws = new WebSocket(`ws://127.0.0.1:${snap.lan.httpPort}/ws`);
+    // WebSocket bidirectional sync check (authenticated with pairing token & same-origin)
+    const ws = new WebSocket(`ws://127.0.0.1:${snap.lan.httpPort}/ws?token=${lanTokenParam}`, {
+      headers: { Origin: `http://127.0.0.1:${snap.lan.httpPort}` },
+    });
     await new Promise((resolve) => ws.once('open', resolve));
     const wsBroadcast = new Promise((resolve) => ws.once('message', (raw) => resolve(JSON.parse(raw.toString()))));
     core.lan.broadcast({ type: 'sync_start', countdownSec: 0 });
@@ -295,7 +299,7 @@ async function runTests() {
     assert.equal(received.type, 'sync_start');
     ws.close();
 
-    // Multipart upload over LAN HTTP
+    // Multipart upload over LAN HTTP (authenticated with pairing token)
     const boundary = '----ToneSyncTestBoundary';
     const fileBuf = fs.readFileSync(pairPos.videoPath);
     const bodyHead = Buffer.from(
@@ -312,6 +316,8 @@ async function runTests() {
           path: '/api/upload-video',
           method: 'POST',
           headers: {
+            'X-ToneSync-Token': snap.lan.pairingToken,
+            Origin: `http://127.0.0.1:${snap.lan.httpPort}`,
             'Content-Type': `multipart/form-data; boundary=${boundary}`,
             'Content-Length': multipartBody.length,
           },
@@ -328,7 +334,12 @@ async function runTests() {
     });
     assert.equal(uploadRes.status, 200);
     assert.equal(uploadRes.body.ok, true);
-    assert.ok(fs.existsSync(uploadRes.body.path), 'Uploaded iPhone video must be written to disk');
+    assert.equal(uploadRes.body.path, undefined, 'Upload response must not leak server disk path');
+    assert.ok(uploadRes.body.fileName, 'Upload response must return safe fileName');
+    assert.ok(
+      fs.existsSync(path.join(core.uploadsDir, uploadRes.body.fileName)),
+      'Uploaded iPhone video must be written to disk'
+    );
 
     console.log('\nALL 6 END-TO-END VERIFICATION TESTS PASSED!');
   } finally {

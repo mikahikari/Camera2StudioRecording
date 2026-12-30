@@ -19,9 +19,18 @@ const {
   DirectoryAudioWatcher,
 } = require('./studioOne');
 const { LanCompanionServer } = require('./lanServer');
+const {
+  isPlainObject,
+  isPathInsideDir,
+  isUncPath,
+  isWaveFile,
+  validateMediaFilePath,
+  collectRegisteredCustomIrPaths,
+  normalizePathForCompare,
+} = require('./security');
 
 class ToneSyncCore extends EventEmitter {
-  constructor({ baseDir, httpPort = 38470, httpsPort = 38471 } = {}) {
+  constructor({ baseDir, httpPort = 38470, httpsPort = 38471, maxUploadBytes, maxWsClients } = {}) {
     super();
     this.baseDir = baseDir || path.join(__dirname, '..');
     this.dataDir = path.join(this.baseDir, 'data');
@@ -42,6 +51,8 @@ class ToneSyncCore extends EventEmitter {
       certDir: this.certDir,
       httpPort,
       httpsPort,
+      maxUploadBytes,
+      maxWsClients,
     });
 
     this.waveformCache = new Map(); // filePath -> { mtimeMs, peaks, durationSec }
@@ -80,8 +91,10 @@ class ToneSyncCore extends EventEmitter {
     });
 
     this.lan.on('video-uploaded', async (info) => {
+      let attached = false;
       try {
         const take = await this.attachVideo(info.path);
+        attached = true;
         this.emit('event', {
           type: 'iphone-video-uploaded',
           fileName: info.originalName,
@@ -93,6 +106,9 @@ class ToneSyncCore extends EventEmitter {
           this.emit('event', { type: 'auto-aligned', take: aligned });
         }
       } catch (err) {
+        if (!attached && info?.path && isPathInsideDir(info.path, this.uploadsDir)) {
+          await fs.promises.unlink(info.path).catch(() => {});
+        }
         this.emit('event', { type: 'error', message: `导入 iPhone 视频失败: ${err.message}` });
       }
     });
@@ -176,14 +192,18 @@ class ToneSyncCore extends EventEmitter {
 
   async updateSettings(patch) {
     const settings = this.store.updateSettings(patch);
-    if (patch.preferredLanIp !== undefined) {
-      this.lan.setPreferredIp(patch.preferredLanIp);
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'preferredLanIp')) {
+      this.lan.setPreferredIp(settings.preferredLanIp);
     }
     this.watcher.configure({
       songDir: settings.studioOneSongDir,
       roundTripDir: settings.roundTripWatchDir,
     });
     return this.getFullSnapshot();
+  }
+
+  rotateLanPairingToken() {
+    return this.lan.rotatePairingToken();
   }
 
   createTake(name) {
@@ -391,12 +411,23 @@ class ToneSyncCore extends EventEmitter {
   }
 
   updateFx(takeId, fxPatch) {
+    if (!isPlainObject(fxPatch)) {
+      throw new Error('效果器参数必须是普通对象');
+    }
+    const cleanPatch = { ...fxPatch };
+    if (Object.prototype.hasOwnProperty.call(cleanPatch, 'customIrPath')) {
+      if (cleanPatch.customIrPath === null || cleanPatch.customIrPath === '') {
+        cleanPatch.customIrPath = null;
+      } else {
+        cleanPatch.customIrPath = validateMediaFilePath(cleanPatch.customIrPath, 'ir');
+      }
+    }
     return this.store.updateTake(takeId, (t) => ({
       ...t,
       fx: {
         ...DEFAULT_FX,
         ...(t.fx || {}),
-        ...fxPatch,
+        ...cleanPatch,
       },
     }));
   }
@@ -412,10 +443,27 @@ class ToneSyncCore extends EventEmitter {
   }
 
   getReverbIrFile({ presetId, decaySec, preDelayMs, customIrPath }) {
-    if (presetId === 'custom' && customIrPath && fs.existsSync(customIrPath)) {
-      return customIrPath;
+    if (presetId === 'custom') {
+      if (typeof customIrPath !== 'string' || !customIrPath.trim() || isUncPath(customIrPath)) {
+        return null;
+      }
+      if (path.extname(customIrPath).toLowerCase() !== '.wav') {
+        return null;
+      }
+      const allowedCustom = collectRegisteredCustomIrPaths(this);
+      if (!allowedCustom.has(normalizePathForCompare(customIrPath))) {
+        return null;
+      }
+      try {
+        const real = fs.realpathSync(path.resolve(customIrPath));
+        if (!fs.statSync(real).isFile() || !isWaveFile(real)) return null;
+        return real;
+      } catch {
+        return null;
+      }
     }
     if (!presetId || presetId === 'none') return null;
+    if (!Object.prototype.hasOwnProperty.call(REVERB_PRESETS, presetId)) return null;
     return ensureIrWavFile(this.irCacheDir, { presetId, decaySec, preDelayMs });
   }
 

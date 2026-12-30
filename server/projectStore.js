@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { sanitizeSettingsPatch, sanitizeLoadedSettings } = require('./security');
 
 const DEFAULT_FX = {
   enabled: false,
@@ -52,8 +53,11 @@ class ProjectStore {
       if (fs.existsSync(this.storePath)) {
         const parsed = JSON.parse(fs.readFileSync(this.storePath, 'utf8'));
         const def = this._defaultState();
+        const settings = sanitizeLoadedSettings(parsed.settings, def.settings);
+        fs.mkdirSync(settings.roundTripWatchDir, { recursive: true });
+        fs.mkdirSync(settings.exportDir, { recursive: true });
         return {
-          settings: { ...def.settings, ...(parsed.settings || {}) },
+          settings,
           activeTakeId: parsed.activeTakeId || null,
           takes: Array.isArray(parsed.takes) ? parsed.takes : [],
         };
@@ -78,7 +82,8 @@ class ProjectStore {
   }
 
   updateSettings(patch) {
-    this.state.settings = { ...this.state.settings, ...patch };
+    const cleanPatch = sanitizeSettingsPatch(patch);
+    this.state.settings = { ...this.state.settings, ...cleanPatch };
     if (this.state.settings.roundTripWatchDir) {
       fs.mkdirSync(this.state.settings.roundTripWatchDir, { recursive: true });
     }

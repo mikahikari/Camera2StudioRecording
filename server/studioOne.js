@@ -6,19 +6,23 @@ const path = require('path');
 const AUDIO_EXTS = new Set(['.wav', '.aif', '.aiff', '.flac', '.mp3', '.m4a']);
 
 // Virtual key codes for Windows SendInput / keybd_event
-const HOTKEY_MAP = {
-  numpad_multiply: { label: '小键盘 * (默认录音)', vk: 0x6a, ctrl: false },
-  space: { label: '空格 Space (停止/播放)', vk: 0x20, ctrl: false },
-  numpad_0: { label: '小键盘 0 (停止)', vk: 0x60, ctrl: false },
-  r: { label: 'R 键', vk: 0x52, ctrl: false },
-  ctrl_r: { label: 'Ctrl + R', vk: 0x52, ctrl: true },
-};
+const HOTKEY_MAP = Object.freeze({
+  numpad_multiply: Object.freeze({ label: '小键盘 * (默认录音)', vk: 0x6a, ctrl: false }),
+  space: Object.freeze({ label: '空格 Space (停止/播放)', vk: 0x20, ctrl: false }),
+  numpad_0: Object.freeze({ label: '小键盘 0 (停止)', vk: 0x60, ctrl: false }),
+  r: Object.freeze({ label: 'R 键', vk: 0x52, ctrl: false }),
+  ctrl_r: Object.freeze({ label: 'Ctrl + R', vk: 0x52, ctrl: true }),
+});
+
+function isValidHotkeyId(hotkeyId) {
+  return typeof hotkeyId === 'string' && Object.prototype.hasOwnProperty.call(HOTKEY_MAP, hotkeyId);
+}
 
 function runPowerShell(script, timeoutMs = 6000) {
   return new Promise((resolve, reject) => {
     execFile(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      ['-NoProfile', '-NonInteractive', '-Command', script],
       { timeout: timeoutMs, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) {
@@ -54,9 +58,16 @@ async function detectStudioOne() {
   }
 }
 
-async function triggerStudioOneHotkey(hotkeyId = 'numpad_multiply') {
-  const spec = HOTKEY_MAP[hotkeyId] || HOTKEY_MAP.numpad_multiply;
-  const ps = `
+function buildTriggerHotkeyScript(hotkeyId) {
+  if (!isValidHotkeyId(hotkeyId)) {
+    throw new Error(`无效的 Studio One 快捷键 ID: ${String(hotkeyId)}`);
+  }
+  const safeHotkeyId = Object.keys(HOTKEY_MAP).find((k) => k === hotkeyId);
+  const spec = HOTKEY_MAP[safeHotkeyId];
+  if (!spec || !Number.isInteger(spec.vk) || typeof spec.ctrl !== 'boolean') {
+    throw new Error(`无效的快捷键映射: ${safeHotkeyId}`);
+  }
+  const script = `
     Add-Type -TypeDefinition @"
     using System;
     using System.Runtime.InteropServices;
@@ -88,12 +99,27 @@ async function triggerStudioOneHotkey(hotkeyId = 'numpad_multiply') {
       ok = $true
       pid = $proc.Id
       windowTitle = $proc.MainWindowTitle
-      hotkey = "${hotkeyId}"
     } | ConvertTo-Json -Compress
   `;
+  return { safeHotkeyId, script };
+}
+
+async function triggerStudioOneHotkey(hotkeyId = 'numpad_multiply') {
+  if (!isValidHotkeyId(hotkeyId)) {
+    return {
+      ok: false,
+      reason: 'invalid_hotkey',
+      message: '无效的 Studio One 快捷键配置',
+    };
+  }
+  const { safeHotkeyId, script } = buildTriggerHotkeyScript(hotkeyId);
   try {
-    const { stdout } = await runPowerShell(ps, 7000);
-    return JSON.parse(stdout || '{"ok":false,"message":"空响应"}');
+    const { stdout } = await runPowerShell(script, 7000);
+    const parsed = JSON.parse(stdout || '{"ok":false,"message":"空响应"}');
+    if (parsed && parsed.ok) {
+      return { ...parsed, hotkey: safeHotkeyId };
+    }
+    return parsed;
   } catch (err) {
     return { ok: false, reason: 'error', message: `触发 Studio One 失败: ${err.message}` };
   }
@@ -268,6 +294,8 @@ class DirectoryAudioWatcher extends EventEmitter {
 
 module.exports = {
   HOTKEY_MAP,
+  isValidHotkeyId,
+  buildTriggerHotkeyScript,
   detectStudioOne,
   triggerStudioOneHotkey,
   resolveMediaFolder,

@@ -5,7 +5,20 @@
  *  2) Live Safari Web Camera synchronized Start/Stop (works over HTTPS)
  */
 
-function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps }) {
+function escapeAttr(str) {
+  return String(str || '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[c]));
+}
+
+function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = '', cspNonce = '' }) {
+  const safeHttpsUrl = escapeAttr(httpsUrl);
+  const safeNonceAttr = cspNonce ? ` nonce="${escapeAttr(cspNonce)}"` : '';
+  const serializedToken = JSON.stringify(String(pairingToken || ''));
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -151,7 +164,7 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps }) {
     <h2>网页相机一键同启同停</h2>
     <div id="httpsNotice" class="${isHttps ? 'hidden' : ''}">
       <p>iPhone Safari 启用网页相机需要 HTTPS 加密连接。点击下方切换（首次访问点「高级 → 继续访问」一次即可）。</p>
-      <a class="big-btn btn-amber" href="${httpsUrl}" style="text-decoration:none; margin-top:10px;">切换到 HTTPS 同步拍摄模式</a>
+      <a class="big-btn btn-amber" href="${safeHttpsUrl}" style="text-decoration:none; margin-top:10px;">切换到 HTTPS 同步拍摄模式</a>
     </div>
     <div id="webCamControls" class="${isHttps ? '' : 'hidden'}">
       <video class="preview" id="camPreview" playsinline autoplay muted></video>
@@ -170,8 +183,15 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps }) {
     <p style="font-size:16px; color:#f3f1ec;">准备起拍（同步脉冲音）</p>
   </div>
 
-  <script>
+  <script${safeNonceAttr}>
     const isHttps = ${isHttps ? 'true' : 'false'};
+    const pairingToken = ${serializedToken} || new URLSearchParams(location.search).get('token') || '';
+    if (window.history && window.history.replaceState && location.search.includes('token=')) {
+      const cleanParams = new URLSearchParams(location.search);
+      cleanParams.delete('token');
+      const nextQuery = cleanParams.toString();
+      window.history.replaceState(null, '', location.pathname + (nextQuery ? '?' + nextQuery : '') + location.hash);
+    }
     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let ws = null;
     let isRemoteRecording = false;
@@ -252,7 +272,8 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps }) {
     }
 
     function connectWs() {
-      ws = new WebSocket(wsProto + '//' + location.host + '/ws');
+      const wsQuery = pairingToken ? '?token=' + encodeURIComponent(pairingToken) : '';
+      ws = new WebSocket(wsProto + '//' + location.host + '/ws' + wsQuery);
       ws.onopen = () => {
         $('wsDot').classList.add('ok');
         $('wsText').textContent = '已连电脑';
@@ -328,6 +349,9 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps }) {
       const xhr = new XMLHttpRequest();
       const started = performance.now();
       xhr.open('POST', '/api/upload-video');
+      if (pairingToken) {
+        xhr.setRequestHeader('X-ToneSync-Token', pairingToken);
+      }
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
           const pct = Math.round((e.loaded / e.total) * 100);
