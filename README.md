@@ -45,8 +45,9 @@ tone-sync-studio/
 ├── tests/
 │   └── verify.mjs         # 6 项端到端自动化验证测试
 ├── .github/
-│   ├── workflows/ci.yml   # GitHub Actions CI 自动语法检查与测试
-│   ├── ISSUE_TEMPLATE/    # Bug / Enhancement Issue 模板
+│   ├── workflows/ci.yml           # GitHub Actions CI 自动语法检查与测试
+│   ├── workflows/release-exe.yml  # Windows .exe 自动构建与 GitHub Release 上传
+│   ├── ISSUE_TEMPLATE/            # Bug / Enhancement Issue 模板
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── start.bat              # Windows 一键启动脚本
 ├── LICENSE                # MIT License
@@ -56,8 +57,8 @@ tone-sync-studio/
 ## 环境要求与快速启动
 
 - **免配置运行（推荐）**：直接从 GitHub Release 下载 **Windows 独立 `.exe` 版本**（无任何 CMD 黑框、无需安装 Node.js）：
-  - `ToneSync-Studio-0.0.1-portable.exe`：单文件免安装便携版，双击即用；
-  - `ToneSync-Studio-Setup-0.0.1.exe`：标准 Windows 安装版，自动创建桌面与开始菜单快捷方式，启动最快。
+  - `ToneSync-Studio-0.0.2-portable.exe`：单文件免安装便携版，双击即用；
+  - `ToneSync-Studio-Setup-0.0.2.exe`：标准 Windows 安装版，自动创建桌面与开始菜单快捷方式，启动最快。
 - **源码运行与自行打包**：Windows 10/11 + **Node.js >= 22.12.0**（FFmpeg 与 FFprobe 已随依赖自动打包，无需单独安装）：
 
 ```bash
@@ -73,7 +74,7 @@ npm test          # 核心 6 项端到端验证测试
 npm run test:all  # 全部 6 套端到端与回归测试套件
 ```
 
-## 使用注意事项（V0.0.1）
+## 使用注意事项（V0.0.2）
 
 - **Windows 防火墙首次放行**：若 iPhone 与电脑在同一 Wi-Fi 下扫码无法打开页面，请在 Windows 防火墙弹窗中允许 `electron.exe`（若当前网络为「公用网络」，建议切换为「专用网络」或手动放行局域网入站 TCP 端口 `38470` / `38471`）。
 - **iPhone 4K 拍摄推荐流程**：优先使用**原生 4K 相机（HTTP 免证书）模式**，先用 iPhone 自带相机拍摄 4K/60fps 并存相册，再从扫码页点击「从相册选择刚拍的视频上传」；超过 `2 GiB` 的超长 4K 视频建议拷贝至电脑后直接拖入软件窗口。

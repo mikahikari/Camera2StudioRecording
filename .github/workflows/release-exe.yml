@@ -10,7 +10,7 @@ on:
       tag:
         description: 'Existing GitHub Release tag to attach Windows .exe assets to'
         required: true
-        default: 'V0.0.1'
+        default: 'V0.0.2'
 
 permissions:
   contents: write
@@ -44,6 +44,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: pwsh
         run: |
-          $files = Get-ChildItem -Path "dist" -Filter "*.exe" | ForEach-Object { $_.FullName }
-          if (-not $files) { throw "No .exe artifacts found in dist/" }
+          $files = @(Get-ChildItem -Path "dist" -Filter "*.exe" | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { throw "No .exe artifacts found in dist/" }
+          Write-Host "Uploading $($files.Count) asset(s) to release $env:RELEASE_TAG :"
+          $files | ForEach-Object { Write-Host "  - $_" }
           gh release upload "$env:RELEASE_TAG" @files --clobber

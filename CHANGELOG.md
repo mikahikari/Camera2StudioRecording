@@ -2,6 +2,20 @@
 
 All notable changes to **ToneSync Studio** will be documented in this file.
 
+## [0.0.2] - 2026-12-30
+
+### Added
+- **Windows 独立 `.exe` 安装包与免安装便携版（零 CMD 黑框）**：集成 `electron-builder`，支持构建 NSIS 标准安装程序（`ToneSync-Studio-Setup-0.0.2.exe`，支持自定义安装目录、桌面与开始菜单快捷方式）及单文件免安装便携版（`ToneSync-Studio-0.0.2-portable.exe`），双击直启桌面窗口，不再弹出 CMD 黑框，也无需本机预装 Node.js。
+- **自定义应用图标自动生成管线**：新增 `scripts/generate-icon.mjs` 生成双音轨波纹图标（`build/icon.png` 与多分辨率 `build/icon.ico`），同步应用于窗口、任务栏、桌面快捷方式及安装程序。
+- **单实例防多开保护**：打包版启用 Electron `requestSingleInstanceLock()`，重复双击应用时自动聚焦已有主窗口，防止重复实例争抢局域网端口。
+- **GitHub Actions 自动化 Windows `.exe` 发布流水线**：新增 `.github/workflows/release-exe.yml`，在发布标签或手动触发时自动运行全量测试、打包 Windows `.exe` 并上传至 GitHub Release。
+
+### Changed & Fixed
+- **ASAR 解包与用户数据目录适配**：
+  - `server/ffmpeg.js` 新增 `resolveUnpackedAsarPath()`，将 `ffmpeg-static` 与 `ffprobe-static` 解包至 `app.asar.unpacked`，确保打包后可正常执行内嵌 FFmpeg/FFprobe 并剔除非 Win64 冗余二进制以缩减包体。
+  - `electron/main.js` 新增 `resolveRuntimeBaseDir()`，打包运行时将 `data/`、`uploads/`、`exports/`、`sessions.json` 与 `lan-cert.pem` 自动持久化至可写目录 `%APPDATA%\ToneSync Studio\`，避免只读安装目录写入失败。
+- **版本与文档更新**：将项目版本号升级至 `0.0.2`，同步更新 `README.md` 中的安装包名称与构建指南。
+
 ## [0.0.1] - 2026-12-30
 
 ### Added
