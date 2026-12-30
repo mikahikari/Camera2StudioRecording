@@ -24,9 +24,9 @@
       </div>
 
       <div class="status-strip">
-        <button id="btnStudioOneStatus" class="status-item" type="button" title="点击重新检测 Studio One Pro">
+        <button id="btnStudioOneStatus" class="status-item" type="button" title="点击重新检测 Studio Pro / Studio One Pro">
           <span class="led" id="ledStudioOne"></span>
-          <span id="txtStudioOne">Studio One 未检测</span>
+          <span id="txtStudioOne">Studio Pro / One 未检测</span>
         </button>
         <div class="status-divider"></div>
         <div class="status-item">
@@ -46,11 +46,11 @@
           <div class="video-frame">
             <video id="videoPlayer" playsinline preload="auto"></video>
             <div class="video-empty" id="videoEmpty">
-              <h2>拖入 iPhone 视频与 Studio One 音频即可开始对轨</h2>
-              <p>也可在右侧「采集与联动」扫码传回 iPhone 4K 原片，或选择 Studio One 工程目录自动抓取录音 WAV。</p>
+              <h2>拖入 iPhone 视频与 Studio Pro / Studio One 音频即可开始对轨</h2>
+              <p>也可在右侧「采集与联动」扫码传回 iPhone 4K 原片，或选择 Studio Pro / Studio One 工程目录自动抓取录音 WAV。</p>
               <div class="empty-actions">
                 <button id="btnEmptyPickVideo" class="btn-primary" type="button">导入 iPhone 视频</button>
-                <button id="btnEmptyPickAudio" class="btn-subtle" type="button">导入 Studio One 音频</button>
+                <button id="btnEmptyPickAudio" class="btn-subtle" type="button">导入吉他干声音频</button>
               </div>
             </div>
           </div>
@@ -95,7 +95,7 @@
             <canvas id="waveformCanvas"></canvas>
             <div class="lane-legend">
               <span class="legend-item"><i class="swatch swatch-video"></i>iPhone 视频参考音</span>
-              <span class="legend-item"><i class="swatch swatch-guitar"></i>Studio One 电吉他音轨</span>
+              <span class="legend-item"><i class="swatch swatch-guitar"></i>Studio Pro / One 电吉他音轨</span>
             </div>
           </div>
 
@@ -147,10 +147,10 @@
         <!-- TAB 1: Capture, Studio One Watch & iPhone LAN Pairing -->
         <div class="inspector-pane" id="pane-capture">
           <div class="rack-section">
-            <h3>Studio One Pro 工程监听</h3>
-            <p class="section-desc">选择当前 Studio One 工程目录（或其 Media 文件夹），停录后自动捕获最新无损电吉他 WAV。</p>
+            <h3>Studio Pro / Studio One 工程监听</h3>
+            <p class="section-desc">选择当前 Studio Pro（含 Studio Pro 8）或 Studio One 工程目录（或其 Media 文件夹），停录后自动捕获最新无损电吉他 WAV。</p>
             <div class="path-row">
-              <input id="inpSongDir" type="text" readonly placeholder="未选择 Studio One 工程目录" />
+              <input id="inpSongDir" type="text" readonly placeholder="未选择 Studio Pro / Studio One 工程目录" />
               <button id="btnPickSongDir" class="btn-subtle" type="button">选择目录</button>
             </div>
             <div class="form-grid-2">
@@ -180,7 +180,7 @@
 
             <div class="recent-list-block">
               <div class="recent-header">
-                <span>最近捕获的 Studio One 录音</span>
+                <span>最近捕获的 DAW 录音</span>
                 <button id="btnRefreshFiles" class="btn-link" type="button">刷新</button>
               </div>
               <div class="recent-list" id="recentAudioList"></div>
@@ -189,7 +189,7 @@
 
           <div class="rack-section">
             <h3>iPhone 局域网扫码联动</h3>
-            <p class="section-desc">确保 iPhone 与电脑在同一 Wi-Fi，用系统相机扫码即可远程控制 Studio One 录音并高速回传 4K 原片。</p>
+            <p class="section-desc">确保 iPhone 与电脑在同一 Wi-Fi，用系统相机扫码即可远程控制 Studio Pro / Studio One 录音并高速回传 4K 原片。</p>
             <div class="qr-mode-row">
               <div class="segmented" id="qrModeSeg">
                 <button class="seg-btn active" data-qrmode="http" type="button">原生 4K 相机（免证书）</button>
@@ -295,13 +295,13 @@
         <!-- TAB 3: Studio One Round-Trip & Native-Aligned Export -->
         <div class="inspector-pane hidden" id="pane-export">
           <div class="rack-section">
-            <h3>独立音频精修往返（Studio One 零二次对轨）</h3>
-            <p class="section-desc">先把对齐好的双轨导出为 00:00.000 同起点分轨包，在 Studio One 里对吉他音轨单独加混响/混音后导出回填，无需再手动对齐。</p>
+            <h3>独立音频精修往返（Studio Pro / One 零二次对轨）</h3>
+            <p class="section-desc">先把对齐好的双轨导出为 00:00.000 同起点分轨包，在 Studio Pro / Studio One 里对吉他音轨单独加混响/混音后导出回填，无需再手动对齐。</p>
             <button id="btnExportStems" class="btn-subtle btn-full" type="button">导出同起点对齐分轨包（视频 + 24-bit WAV）</button>
             <div class="stems-status" id="lblStemsStatus"></div>
 
             <div class="sub-divider"></div>
-            <h3>回填 Studio One 处理后的音频</h3>
+            <h3>回填 DAW 处理后的音频</h3>
             <p class="section-desc">将处理完的 WAV 放入监听目录或手动导入，软件将沿用已锁定对齐参数。</p>
             <div class="path-row">
               <input id="inpRoundTripDir" type="text" readonly placeholder="回填监听目录" />
@@ -315,7 +315,7 @@
             <label class="field" style="margin-top: 8px;">
               <span>当前合成使用的音轨</span>
               <select id="selAudioSource">
-                <option value="raw">原始 Studio One 干声（配合内置效果链）</option>
+                <option value="raw">原始 DAW 干声（配合内置效果链）</option>
                 <option value="processed_pre_aligned" disabled>回填精修 WAV（基于 00:00 对齐分轨，偏移 0ms）</option>
                 <option value="processed_apply_offset" disabled>回填精修 WAV（基于原始工程，套用锁定偏移）</option>
               </select>

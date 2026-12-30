@@ -2,6 +2,15 @@
 
 All notable changes to **ToneSync Studio** will be documented in this file.
 
+## [0.0.3] - 2026-12-30
+
+### Added & Improved
+- **全面兼容 Studio Pro（含 Studio Pro 8）与 Studio One Pro**：
+  - `server/studioOne.js` 将 Windows 进程检测与 Win32 快捷键联动匹配升级为 `^Studio (?:Pro|One)(?:[\s._-]|$)`，直接识别新版 `Studio Pro.exe`（如 `D:\Studio Pro 8\Studio Pro.exe`）及经典 `Studio One.exe`，同时精准排除 `PlugInScanner` 与无关进程。
+  - 优先锁定带窗口标题的 DAW 主窗口（避免误切后台无标题辅助窗口），并在状态接口返回实际识别的 `dawName`（`Studio Pro` 或 `Studio One`）。
+  - 桌面端顶栏状态灯、提示文案与 iPhone 扫码遥控页同步更新，连接 Studio Pro 8 时动态显示 `Studio Pro 就绪`。
+- **补全双 DAW 兼容性自动化回归测试**：在 `tests/regression-solver-4.mjs` 与 `tests/regression-solver-5.mjs` 新增 Studio Pro 8 / Studio One Pro 进程匹配、误匹配防护与前端顶栏动态显示断言。
+
 ## [0.0.2] - 2026-12-30
 
 ### Added

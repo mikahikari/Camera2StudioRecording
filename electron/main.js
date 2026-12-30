@@ -169,7 +169,7 @@ function registerIpc() {
       throw new Error(`不支持的文件选择类型: ${String(kind)}`);
     }
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: kind === 'video' ? '选择 iPhone 视频文件' : kind === 'ir' ? '选择混响脉冲响应 IR (.wav)' : '选择 Studio One 音频 WAV',
+      title: kind === 'video' ? '选择 iPhone 视频文件' : kind === 'ir' ? '选择混响脉冲响应 IR (.wav)' : '选择 Studio Pro / Studio One 音频 WAV',
       properties: ['openFile'],
       filters: filterMap[kind],
     });

@@ -5,6 +5,19 @@ const path = require('path');
 
 const AUDIO_EXTS = new Set(['.wav', '.aif', '.aiff', '.flac', '.mp3', '.m4a']);
 const PS_LINE_PREFIX = '__TONESYNC_PS__:';
+const DAW_PROCESS_REGEX_PS = '^Studio (?:Pro|One)(?:[\\s._-]|$)';
+const DAW_PROCESS_PATTERN = /^Studio (?:Pro|One)(?:[\s._-]|$)/i;
+
+function isSupportedDawProcessName(processName) {
+  return DAW_PROCESS_PATTERN.test(String(processName || '').trim());
+}
+
+function getDawDisplayName(processName) {
+  const name = String(processName || '').trim();
+  if (/^Studio Pro(?:[\s._-]|$)/i.test(name)) return 'Studio Pro';
+  if (/^Studio One(?:[\s._-]|$)/i.test(name)) return 'Studio One';
+  return 'Studio Pro / Studio One';
+}
 
 // Virtual key codes for Windows SendInput
 const HOTKEY_MAP = Object.freeze({
@@ -299,8 +312,9 @@ while ($true) {
     $reqId = $req.id
     $op = [string]$req.op
     if ($op -eq 'detect') {
-      $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^Studio One' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+      $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '${DAW_PROCESS_REGEX_PS}' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Sort-Object { [string]::IsNullOrEmpty($_.MainWindowTitle) } | Select-Object -First 1
       if ($proc) {
+        $dawName = if ($proc.ProcessName -match '^Studio Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
         Emit-ToneSyncResponse ([PSCustomObject]@{
           id = $reqId
           ok = $true
@@ -308,6 +322,7 @@ while ($true) {
             running = $true
             pid = $proc.Id
             processName = $proc.ProcessName
+            dawName = $dawName
             windowTitle = $proc.MainWindowTitle
           }
         })
@@ -364,10 +379,12 @@ while ($true) {
       $hwnd = [IntPtr]::Zero
       $pidVal = 0
       $winTitle = ''
+      $procName = ''
+      $dawName = 'Studio Pro / Studio One'
       if ($null -ne $req.targetHwnd -and [Int64]$req.targetHwnd -ne 0) {
         $hwnd = [IntPtr][Int64]$req.targetHwnd
       } else {
-        $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^Studio One' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+        $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '${DAW_PROCESS_REGEX_PS}' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Sort-Object { [string]::IsNullOrEmpty($_.MainWindowTitle) } | Select-Object -First 1
         if (-not $proc) {
           Emit-ToneSyncResponse ([PSCustomObject]@{
             id = $reqId
@@ -375,7 +392,7 @@ while ($true) {
             data = [PSCustomObject]@{
               ok = $false
               reason = 'not_running'
-              message = '未检测到正在运行的 Studio One Pro 窗口'
+              message = '未检测到正在运行的 Studio Pro / Studio One 窗口'
             }
           })
           continue
@@ -383,6 +400,8 @@ while ($true) {
         $hwnd = $proc.MainWindowHandle
         $pidVal = $proc.Id
         $winTitle = $proc.MainWindowTitle
+        $procName = $proc.ProcessName
+        $dawName = if ($proc.ProcessName -match '^Studio Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
       }
       $res = [ToneSyncWin32]::FocusAndSendHotkey($hwnd, [UInt16]$req.vk, [bool]$req.ctrl)
       if (-not $res.Focused) {
@@ -393,9 +412,11 @@ while ($true) {
             ok = $false
             reason = 'focus_failed'
             pid = $pidVal
+            processName = $procName
+            dawName = $dawName
             windowTitle = $winTitle
             sentInputs = [int]$res.SentInputs
-            message = '无法将 Studio One Pro 窗口切至前台（可能受 Windows 前台锁定或管理员权限隔离限制），已取消发送快捷键以避免误触其他窗口'
+            message = ('无法将 ' + $dawName + ' 窗口切至前台（可能受 Windows 前台锁定或管理员权限隔离限制），已取消发送快捷键以避免误触其他窗口')
           }
         })
       } elseif ($res.SentInputs -eq 0) {
@@ -406,9 +427,11 @@ while ($true) {
             ok = $false
             reason = 'send_input_failed'
             pid = $pidVal
+            processName = $procName
+            dawName = $dawName
             windowTitle = $winTitle
             lastError = [int]$res.LastError
-            message = '向 Studio One Pro 发送按键失败（可能受管理员权限 UIPI 隔离限制）'
+            message = ('向 ' + $dawName + ' 发送按键失败（可能受管理员权限 UIPI 隔离限制）')
           }
         })
       } else {
@@ -418,6 +441,8 @@ while ($true) {
           data = [PSCustomObject]@{
             ok = $true
             pid = $pidVal
+            processName = $procName
+            dawName = $dawName
             windowTitle = $winTitle
             scanCode = [int]$res.ScanCode
             extended = [bool]$res.Extended
@@ -624,19 +649,22 @@ function buildTriggerHotkeyScript(hotkeyId) {
     if (-not ('ToneSyncWin32' -as [type])) {
       Add-Type -TypeDefinition $src -Language CSharp
     }
-    $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '^Studio One' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+    $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '${DAW_PROCESS_REGEX_PS}' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Sort-Object { [string]::IsNullOrEmpty($_.MainWindowTitle) } | Select-Object -First 1
     if (-not $proc) {
-      [PSCustomObject]@{ ok = $false; reason = 'not_running'; message = '未检测到正在运行的 Studio One Pro 窗口' } | ConvertTo-Json -Compress
+      [PSCustomObject]@{ ok = $false; reason = 'not_running'; message = '未检测到正在运行的 Studio Pro / Studio One 窗口' } | ConvertTo-Json -Compress
       exit 0
     }
+    $dawName = if ($proc.ProcessName -match '^Studio Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
     $res = [ToneSyncWin32]::FocusAndSendHotkey($proc.MainWindowHandle, [UInt16]${spec.vk}, $${spec.ctrl ? 'true' : 'false'})
     if (-not $res.Focused) {
-      [PSCustomObject]@{ ok = $false; reason = 'focus_failed'; pid = $proc.Id; windowTitle = $proc.MainWindowTitle; sentInputs = [int]$res.SentInputs; message = '无法将 Studio One Pro 窗口切至前台' } | ConvertTo-Json -Compress
+      [PSCustomObject]@{ ok = $false; reason = 'focus_failed'; pid = $proc.Id; processName = $proc.ProcessName; dawName = $dawName; windowTitle = $proc.MainWindowTitle; sentInputs = [int]$res.SentInputs; message = ('无法将 ' + $dawName + ' 窗口切至前台') } | ConvertTo-Json -Compress
       exit 0
     }
     [PSCustomObject]@{
       ok = ($res.SentInputs -gt 0)
       pid = $proc.Id
+      processName = $proc.ProcessName
+      dawName = $dawName
       windowTitle = $proc.MainWindowTitle
       scanCode = [int]$res.ScanCode
       extended = [bool]$res.Extended
@@ -1082,6 +1110,9 @@ class DirectoryAudioWatcher extends EventEmitter {
 
 module.exports = {
   HOTKEY_MAP,
+  DAW_PROCESS_PATTERN,
+  isSupportedDawProcessName,
+  getDawDisplayName,
   isValidHotkeyId,
   buildTriggerHotkeyScript,
   runPowerShell,

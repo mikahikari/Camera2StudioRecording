@@ -1019,6 +1019,9 @@ async function testIssue2NudgeRecordEventsAndErrors() {
   assert.equal(bootstrapCalls, bsBefore, 'Topbar status events must NOT trigger getBootstrap()');
   assert.equal(env.byId.get('ledStudioOne').classList.contains('on'), true);
   assert.ok(env.byId.get('txtStudioOne').textContent.includes('Studio One 就绪'));
+
+  await eventCallback({ type: 'studio-one-status', status: { running: true, processName: 'Studio Pro', dawName: 'Studio Pro', windowTitle: 'Studio Pro - Guitar.song' } });
+  assert.ok(env.byId.get('txtStudioOne').textContent.includes('Studio Pro 就绪'), 'Topbar must display Studio Pro when Studio Pro 8 is detected');
   assert.equal(env.byId.get('txtPhone').textContent, 'iPhone 已连接 (2)');
   assert.equal(env.byId.get('btnRecordSync').textContent, '联动录音');
   assert.equal(env.byId.get('takeSelect').options[0], takeOptRef, '<select id="takeSelect"> must NOT be rebuilt');

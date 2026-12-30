@@ -14,6 +14,9 @@ const WebSocket = require('ws');
 const { ToneSyncCore } = require('../server/appCore');
 const {
   HOTKEY_MAP,
+  isSupportedDawProcessName,
+  getDawDisplayName,
+  buildTriggerHotkeyScript,
   runPowerShell,
   warmStudioOneHelper,
   shutdownStudioOneWorker,
@@ -498,17 +501,30 @@ function bootMobilePageSandbox(options = {}) {
 async function testIssue13() {
   console.log('\n=== [Issue #13] Studio One Win32 Focus/SendInput/UTF-8 & DirectoryAudioWatcher ===');
 
+  // 13.0 Dual DAW compatibility (Studio Pro 8 + Studio One Pro) without false positives
+  assert.equal(isSupportedDawProcessName('Studio Pro'), true, 'Must recognize Studio Pro (Studio Pro 8)');
+  assert.equal(isSupportedDawProcessName('Studio Pro 8'), true, 'Must recognize versioned Studio Pro process name');
+  assert.equal(isSupportedDawProcessName('Studio One'), true, 'Must recognize legacy Studio One');
+  assert.equal(isSupportedDawProcessName('Studio One 7'), true, 'Must recognize versioned Studio One process name');
+  assert.equal(isSupportedDawProcessName('PlugInScanner'), false, 'Must ignore PlugInScanner helper');
+  assert.equal(isSupportedDawProcessName('Studio Project Manager'), false, 'Must not false-match Studio Project*');
+  assert.equal(isSupportedDawProcessName('Studio OneNote'), false, 'Must not false-match Studio OneNote');
+  assert.equal(getDawDisplayName('Studio Pro'), 'Studio Pro');
+  assert.equal(getDawDisplayName('Studio One'), 'Studio One');
+  const { script: hotkeyScript } = buildTriggerHotkeyScript('numpad_multiply');
+  assert.ok(hotkeyScript.includes('^Studio (?:Pro|One)'), 'PowerShell hotkey script must match both Studio Pro and Studio One');
+
   // 13.1 PowerShell UTF-8 output encoding (zero mojibake on Chinese messages & titles)
   const psTitleTest = await runPowerShell(
-    '[PSCustomObject]@{ running = $true; windowTitle = "Studio One - 吉他录制测试.song" } | ConvertTo-Json -Compress'
+    '[PSCustomObject]@{ running = $true; windowTitle = "Studio Pro - 吉他录制测试.song" } | ConvertTo-Json -Compress'
   );
   const parsedTitle = JSON.parse(psTitleTest.stdout);
-  assert.equal(parsedTitle.windowTitle, 'Studio One - 吉他录制测试.song', 'UTF-8 Chinese window title must not be corrupted');
+  assert.equal(parsedTitle.windowTitle, 'Studio Pro - 吉他录制测试.song', 'UTF-8 Chinese window title must not be corrupted');
   assert.ok(!psTitleTest.stdout.includes('\uFFFD'), 'UTF-8 output must never contain replacement char');
 
   const notRunningRes = await triggerStudioOneHotkey('numpad_multiply');
   if (!notRunningRes.ok && notRunningRes.reason === 'not_running') {
-    assert.equal(notRunningRes.message, '未检测到正在运行的 Studio One Pro 窗口');
+    assert.equal(notRunningRes.message, '未检测到正在运行的 Studio Pro / Studio One 窗口');
     assert.ok(!notRunningRes.message.includes('\uFFFD'), 'triggerStudioOneHotkey message must be valid UTF-8');
   }
 

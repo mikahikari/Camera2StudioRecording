@@ -10,7 +10,7 @@ on:
       tag:
         description: 'Existing GitHub Release tag to attach Windows .exe assets to'
         required: true
-        default: 'V0.0.2'
+        default: 'V0.0.3'
 
 permissions:
   contents: write

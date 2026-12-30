@@ -148,12 +148,12 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = 
     <button class="tab" id="tabWebCam" type="button">网页同步直录</button>
   </div>
 
-  <!-- Mode 1: Native 4K Camera & Studio One Remote -->
+  <!-- Mode 1: Native 4K Camera & Studio Pro / Studio One Remote -->
   <section class="panel" id="panelNative">
-    <h2>遥控 Studio One Pro 录音</h2>
-    <p>抱着吉他直接点下方按钮，远程触发电脑 Studio One Pro 开始或停止录音，并播放同步参考音提示。</p>
+    <h2>遥控 Studio Pro / Studio One 录音</h2>
+    <p>抱着吉他直接点下方按钮，远程触发电脑 Studio Pro（含 Studio Pro 8）或 Studio One Pro 开始或停止录音，并播放同步参考音提示。</p>
     <div class="timer" id="remoteTimer">00:00.0</div>
-    <button class="big-btn btn-rec" id="btnRemoteToggle" type="button">开始联动 Studio One 录音</button>
+    <button class="big-btn btn-rec" id="btnRemoteToggle" type="button">开始联动 Studio Pro / One 录音</button>
   </section>
 
   <section class="panel" id="panelUpload">
@@ -188,7 +188,7 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = 
         <button class="big-btn btn-ghost btn-sm" id="btnFlipCam" type="button">前后切换</button>
       </div>
       <div class="timer" id="webCamTimer">00:00.0</div>
-      <button class="big-btn btn-rec" id="btnSyncCamToggle" type="button">一键同时录制（iPhone + Studio One）</button>
+      <button class="big-btn btn-rec" id="btnSyncCamToggle" type="button">一键同时录制（iPhone + Studio Pro/One）</button>
       <div class="progress-wrap hidden" id="webCamUploadWrap" style="margin-top:12px;"><div class="progress-bar" id="webCamUploadBar"></div></div>
       <div class="row hidden" id="webCamActionRow" style="margin-top:10px;">
         <button class="big-btn btn-amber btn-sm hidden" id="btnWebCamRetryUpload" type="button">重新上传</button>
@@ -650,10 +650,10 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = 
       const btn = $('btnRemoteToggle');
       if (isRemoteRecording) {
         btn.classList.add('recording');
-        btn.textContent = '停止 Studio One 录音';
+        btn.textContent = '停止 Studio Pro / One 录音';
       } else {
         btn.classList.remove('recording');
-        btn.textContent = '开始联动 Studio One 录音';
+        btn.textContent = '开始联动 Studio Pro / One 录音';
       }
     }
 
@@ -661,7 +661,7 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = 
       const btn = $('btnSyncCamToggle');
       if (btn) {
         btn.classList.remove('recording');
-        btn.textContent = '一键同时录制（iPhone + Studio One）';
+        btn.textContent = '一键同时录制（iPhone + Studio Pro/One）';
       }
       if ($('btnFlipCam')) $('btnFlipCam').disabled = false;
       if ($('btnStartCam')) $('btnStartCam').disabled = false;

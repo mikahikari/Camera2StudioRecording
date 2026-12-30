@@ -267,13 +267,21 @@ export function initApp(deps = {}) {
     waveformDeck.setPlayhead(cur);
   }
 
+  function getDetectedDawLabel(studioOne) {
+    if (studioOne?.dawName) return String(studioOne.dawName);
+    if (/^Studio Pro(?:[\s._-]|$)/i.test(String(studioOne?.processName || ''))) return 'Studio Pro';
+    if (/^Studio Pro\b/i.test(String(studioOne?.windowTitle || ''))) return 'Studio Pro';
+    return 'Studio One';
+  }
+
   function updateTopbarStatusUi() {
     if (!state) return;
     const s1Running = Boolean(state.studioOne?.running);
+    const dawLabel = getDetectedDawLabel(state.studioOne);
     $('ledStudioOne').classList.toggle('on', s1Running);
     $('txtStudioOne').textContent = s1Running
-      ? `Studio One 就绪${state.studioOne.windowTitle ? ` · ${state.studioOne.windowTitle.slice(0, 22)}` : ''}`
-      : 'Studio One 未检测';
+      ? `${dawLabel} 就绪${state.studioOne.windowTitle ? ` · ${state.studioOne.windowTitle.slice(0, 22)}` : ''}`
+      : 'Studio Pro / One 未检测';
 
     const phoneCount = state.lan?.connectedClients || 0;
     $('ledPhone').classList.toggle('on', phoneCount > 0);
@@ -483,7 +491,7 @@ export function initApp(deps = {}) {
     const recentEl = $('recentAudioList');
     recentEl.innerHTML = '';
     if (!state.recentStudioOneFiles || state.recentStudioOneFiles.length === 0) {
-      recentEl.innerHTML = '<div class="hint-text">暂未发现 WAV 文件。请先选择 Studio One 工程目录。</div>';
+      recentEl.innerHTML = '<div class="hint-text">暂未发现 WAV 文件。请先选择 Studio Pro / Studio One 工程目录。</div>';
     } else {
       for (const f of state.recentStudioOneFiles.slice(0, 10)) {
         const btn = doc.createElement('button');
@@ -494,7 +502,7 @@ export function initApp(deps = {}) {
           try {
             const next = await api.attachRawAudio(f.path, state?.activeTakeId || take.id);
             renderAll(next, { reloadMedia: true });
-            showToast(`已载入 Studio One 音轨：${f.fileName}`);
+            showToast(`已载入 DAW 音轨：${f.fileName}`);
           } catch (err) {
             showToast(err.message, 'err');
           }
@@ -715,17 +723,18 @@ export function initApp(deps = {}) {
     }
   };
 
-  // Studio One Status & Synced Record
+  // Studio Pro / Studio One Status & Synced Record
   $('btnStudioOneStatus').onclick = async () => {
     try {
       const next = await api.refreshStudioOne();
       renderAll(next);
+      const dawLabel = getDetectedDawLabel(next.studioOne);
       showToast(
-        next.studioOne.running ? '已检测到 Studio One Pro' : '未检测到 Studio One Pro 运行',
+        next.studioOne.running ? `已检测到 ${dawLabel}` : '未检测到 Studio Pro / Studio One 运行',
         next.studioOne.running ? 'ok' : 'err'
       );
     } catch (err) {
-      showToast(`检测 Studio One 失败：${err.message}`, 'err');
+      showToast(`检测 Studio Pro / Studio One 失败：${err.message}`, 'err');
     }
   };
 
@@ -744,14 +753,15 @@ export function initApp(deps = {}) {
         if (res?.cancelled) {
           showToast(res?.studioOne?.message || '已取消联动录音');
         } else if (res?.studioOne?.ok) {
-          showToast('已联动触发 Studio One Pro 与 iPhone 开始录音');
+          const dawLabel = getDetectedDawLabel(res.studioOne);
+          showToast(`已联动触发 ${dawLabel} 与 iPhone 开始录音`);
         } else {
-          showToast(res?.studioOne?.message || '已向 iPhone 发送开录信号（未检测到 Studio One 窗口）', 'err');
+          showToast(res?.studioOne?.message || '已向 iPhone 发送开录信号（未检测到 Studio Pro / Studio One 窗口）', 'err');
         }
       } else {
         await api.stopSyncedRecording();
         state.isRecording = false;
-        showToast('已停止联动录音，正在等待 Studio One WAV 与 iPhone 视频回传');
+        showToast('已停止联动录音，正在等待 Studio Pro / Studio One WAV 与 iPhone 视频回传');
       }
     } catch (err) {
       showToast(`联动录音操作失败：${err.message}`, 'err');
@@ -1030,11 +1040,11 @@ export function initApp(deps = {}) {
   // Capture & Studio One Settings
   $('btnPickSongDir').onclick = async () => {
     try {
-      const dir = await api.pickDirectory('选择 Studio One 工程目录（或其 Media 目录）');
+      const dir = await api.pickDirectory('选择 Studio Pro / Studio One 工程目录（或其 Media 目录）');
       if (!dir) return;
       const next = await api.updateSettings({ studioOneSongDir: dir });
       renderAll(next);
-      showToast('已开始监听 Studio One 录音目录');
+      showToast('已开始监听 Studio Pro / Studio One 录音目录');
     } catch (err) {
       showToast(`设置工程目录失败：${err.message}`, 'err');
     }
@@ -1237,7 +1247,7 @@ export function initApp(deps = {}) {
       const res = await api.exportAlignedStems(state.activeTakeId, { trimMode: exportVideoMode });
       renderAll(res.snapshot);
       const stemsNotice = res.bundle?.notice ? `（${res.bundle.notice}）` : '';
-      showToast(`已导出 00:00 同起点对齐分轨包（视频 + 24-bit WAV），可直接拖入 Studio One 混音${stemsNotice}`);
+      showToast(`已导出 00:00 同起点对齐分轨包（视频 + 24-bit WAV），可直接拖入 Studio Pro / Studio One 混音${stemsNotice}`);
       await api.revealPath(res.bundle.alignedWavPath);
     } catch (err) {
       showToast(err.message, 'err');
@@ -1253,7 +1263,7 @@ export function initApp(deps = {}) {
       if (!filePath) return;
       const next = await api.attachProcessedAudio(filePath, state.activeTakeId);
       renderAll(next, { reloadMedia: true });
-      showToast('已回填 Studio One 处理后音轨，对齐偏移已自动保持同步');
+      showToast('已回填 Studio Pro / Studio One 处理后音轨，对齐偏移已自动保持同步');
     } catch (err) {
       showToast(err.message, 'err');
     }
@@ -1263,7 +1273,7 @@ export function initApp(deps = {}) {
     try {
       const next = await api.setActiveAudioSource(state.activeTakeId, 'raw');
       renderAll(next, { reloadMedia: true });
-      showToast('已切回原始 Studio One 干声');
+      showToast('已切回原始 DAW 干声');
     } catch (err) {
       showToast(err.message, 'err');
     }
@@ -1363,7 +1373,7 @@ export function initApp(deps = {}) {
     }
 
     if (ev.type === 'auto-captured-raw-audio') {
-      showToast(`已自动捕获 Studio One 新录音：${ev.fileName}`);
+      showToast(`已自动捕获新录音：${ev.fileName}`);
     } else if (ev.type === 'auto-captured-processed-audio') {
       showToast(`已自动回填精修音轨：${ev.fileName}`);
     } else if (ev.type === 'iphone-video-uploaded') {
