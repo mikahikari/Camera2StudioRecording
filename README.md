@@ -29,12 +29,13 @@ tone-sync-studio/
 │   ├── aligner.js         # 纯 JS Radix-2 FFT 两阶段电吉他瞬态包络 + GCC-PHAT 毫秒对齐引擎
 │   ├── appCore.js         # 业务编排核心（Take 管理、对齐、监听、导出与回填）
 │   ├── ffmpeg.js          # FFmpeg/FFprobe 封装、样本级对齐、无损直通与分轨包渲染
-│   ├── lanServer.js       # 局域网 HTTP/HTTPS 服务器、二维码、WebSocket 与分块流式上传
+│   ├── lanServer.js       # 局域网 HTTP/HTTPS 服务器、配对鉴权、二维码、WebSocket 与流式上传
 │   ├── mobilePage.js      # iPhone Safari 零安装遥控与传片伴侣页面
-│   ├── projectStore.js    # Take 会话与对齐锁定状态持久化存储
-│   ├── reverbIr.js        # 立体声卷积混响脉冲响应 (IR) WAV 生成器
+│   ├── projectStore.js    # Take 会话与对齐锁定状态持久化存储（Windows 退避原子写）
+│   ├── reverbIr.js        # 立体声卷积混响脉冲响应 (IR) WAV 生成器与原子 LRU 缓存
+│   ├── security.js        # 统一安全边界模块（路径/UNC 校验、媒体白名单、令牌与 CSRF 防护）
 │   ├── standalone.js      # 可选浏览器独立运行/预览服务
-│   └── studioOne.js       # Windows Studio One Pro 进程检测、快捷键触发与目录稳定性监听
+│   └── studioOne.js       # Windows Studio One Pro 常驻 Win32 快捷键触发与目录稳定性监听
 ├── renderer/
 │   ├── index.html         # 桌面工作站主界面（含严格 CSP）
 │   ├── styles.css         # 深色录音棚视觉样式
@@ -52,9 +53,10 @@ tone-sync-studio/
 └── package.json
 ```
 
-## 快速启动
+## 环境要求与快速启动
 
-双击项目根目录下的 `start.bat`，或在终端运行：
+- **运行环境**：Windows 10/11 + **Node.js >= 22.12.0**（FFmpeg 与 FFprobe 已随依赖自动打包，无需单独安装）
+- **一键启动**：直接双击项目根目录下的 `start.bat`（首次运行会自动检测并安装依赖），或在终端运行：
 
 ```bash
 npm install
@@ -64,8 +66,17 @@ npm start
 ## 运行自动化验证测试
 
 ```bash
-npm test
+npm test          # 核心 6 项端到端验证测试
+npm run test:all  # 全部 6 套端到端与回归测试套件
 ```
+
+## 使用注意事项（V0.0.1）
+
+- **Windows 防火墙首次放行**：若 iPhone 与电脑在同一 Wi-Fi 下扫码无法打开页面，请在 Windows 防火墙弹窗中允许 `electron.exe`（若当前网络为「公用网络」，建议切换为「专用网络」或手动放行局域网入站 TCP 端口 `38470` / `38471`）。
+- **iPhone 4K 拍摄推荐流程**：优先使用**原生 4K 相机（HTTP 免证书）模式**，先用 iPhone 自带相机拍摄 4K/60fps 并存相册，再从扫码页点击「从相册选择刚拍的视频上传」；超过 `2 GiB` 的超长 4K 视频建议拷贝至电脑后直接拖入软件窗口。
+- **HEVC / 10-bit HDR / ProRes 说明**：iPhone 10-bit HDR（HLG）视频推荐使用「无损直通画质」导出以原样保留 HDR；ProRes `.MOV` 暂不支持窗口内画面预览，但导出时会自动转码为 H.264 MP4 并保留精确同步。
+- **Studio One Pro 联动建议**：请保持 ToneSync Studio 与 Studio One Pro 运行在**相同权限级别**（建议均为普通权限）；推荐将停止快捷键设为「小键盘 0」避免未起录时误触播放；录音轨建议使用 Studio One 默认的 `.wav` 格式（Chromium 预览引擎不支持 `.aif/.aiff`）。
+- **起录间隔与历史缓存**：双端起录时间差需在 **±2 分钟**以内；上传的原始视频与导出成片分别保存在 `uploads/` 与 `exports/` 目录，长期使用请按需定期清理。
 
 ## 许可证
 

@@ -613,6 +613,65 @@ async function runIssue8Tests() {
   assert.throws(() => nextPow2(0), RangeError);
   assert.throws(() => nextPow2(Number.NaN), RangeError);
   console.log('[8.6] nextPow2 overflow guards passed');
+
+  // 8.7 Headphone silent-attenuator scenario: -50 dBFS unplugged pick bleed + accidental -2 dBFS screen tap / stand bump
+  {
+    const durSec = 45;
+    const len = durSec * sr;
+    const ampTrack = new Float32Array(len);
+    const pickBleed = new Float32Array(len);
+    let rng = 20261230;
+    const nextRand = () => {
+      rng = (rng * 1664525 + 1013904223) >>> 0;
+      return rng / 4294967296 - 0.5;
+    };
+    const freqs = [110, 130.8, 146.8, 164.8, 196, 220, 246.9, 293.7];
+    let cursor = 0.8;
+    let idx = 0;
+    while (cursor < durSec - 1.5) {
+      const s = Math.floor(cursor * sr);
+      const f = freqs[idx % freqs.length];
+      const nLen = Math.floor(0.42 * sr);
+      for (let i = 0; i < nLen && s + i < len; i++) {
+        const t = i / sr;
+        const env = Math.min(1, i / (0.002 * sr)) * Math.exp(-t / 0.19);
+        const body = Math.sin(2 * Math.PI * f * t) + 0.5 * Math.sin(2 * Math.PI * f * 2 * t);
+        ampTrack[s + i] += Math.tanh(body * 4.5 * env) * 0.65;
+        if (i < Math.floor(0.025 * sr)) {
+          // -50 dBFS (~0.00316) quiet unplugged string pick click
+          pickBleed[s + i] += (nextRand() * 0.6 + Math.sin(2 * Math.PI * 2300 * t) * 0.4) * Math.exp(-t / 0.007) * 0.0032;
+        }
+      }
+      cursor += 0.48 + ((idx * 17) % 5) * 0.09;
+      idx++;
+    }
+    // Add -55 dBFS (~0.0018) room noise + mild room reflections + one loud -2 dBFS (~0.79) accidental phone screen tap
+    const pickWithRoom = new Float32Array(len);
+    const r1 = Math.round(0.013 * sr);
+    const r2 = Math.round(0.029 * sr);
+    for (let i = 0; i < len; i++) {
+      const n = nextRand() * 0.0018;
+      pickBleed[i] += n;
+      pickWithRoom[i] = pickBleed[i] + (i >= r1 ? pickBleed[i - r1] * 0.35 : 0) + (i >= r2 ? pickBleed[i - r2] * 0.2 : 0);
+    }
+    // Inject a single -2 dBFS stand-bump / screen-tap transient at t=18.2s
+    const tapIdx = Math.floor(18.2 * sr);
+    for (let i = 0; i < Math.floor(0.02 * sr); i++) {
+      const bump = Math.sin(2 * Math.PI * 420 * (i / sr)) * Math.exp(-i / (0.004 * sr)) * 0.79;
+      pickBleed[tapIdx + i] += bump;
+      pickWithRoom[tapIdx + i] += bump;
+    }
+
+    const trueOffsetMs = -1680.0;
+    const shift = Math.round((Math.abs(trueOffsetMs) / 1000) * sr);
+    const shiftedAmp = shiftPcm(ampTrack, shift, ampTrack.length + shift + sr);
+
+    const resDry = alignAudioTracks(pickBleed, shiftedAmp, { sampleRate: sr });
+    const resRoom = alignAudioTracks(pickWithRoom, shiftedAmp, { sampleRate: sr });
+    console.log(`[8.7] Headphone -50dBFS + -2dBFS bump: dry=${resDry.offsetMs}ms (err=${Math.abs(resDry.offsetMs - trueOffsetMs).toFixed(2)}ms), room=${resRoom.offsetMs}ms (err=${Math.abs(resRoom.offsetMs - trueOffsetMs).toFixed(2)}ms)`);
+    assert.ok(Math.abs(resDry.offsetMs - trueOffsetMs) < 5.0, `Headphone + bump (dry) drifted: ${resDry.offsetMs} ms`);
+    assert.ok(Math.abs(resRoom.offsetMs - trueOffsetMs) < 5.0, `Headphone + bump (room) drifted: ${resRoom.offsetMs} ms`);
+  }
 }
 
 async function runIssue9Tests(tmpRoot) {

@@ -1,7 +1,10 @@
 {
   "name": "tone-sync-studio",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "description": "Windows 桌面电吉他音画同录与毫秒级自动对轨工作站（适配 Studio One Pro + iPhone）",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "main": "electron/main.js",
   "scripts": {
     "start": "electron .",

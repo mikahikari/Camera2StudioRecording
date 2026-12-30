@@ -2,13 +2,19 @@
 
 All notable changes to **ToneSync Studio** will be documented in this file.
 
-## [1.0.0] - 2026-12-30
+## [0.0.1] - 2026-12-30
 
 ### Added
-- Windows Electron desktop workstation tailored for `Electric Guitar -> Amp -> Power Attenuator -> Audio Interface -> Studio One Pro` paired with iPhone video recording.
-- Two-stage DSP alignment engine (`server/aligner.js`): 500 Hz onset-envelope coarse matching + multi-candidate 4 kHz fine envelope & 16 kHz GCC-PHAT sub-millisecond refinement.
-- Sample-accurate FFmpeg export pipeline (`server/ffmpeg.js`) supporting lossless `-c:v copy` MP4 export, frame-accurate trim encode, and `00:00.000` native-aligned stems bundles (`aligned_video.mp4` + 48 kHz 24-bit `aligned_guitar.wav`) for zero-realign Studio One Pro round-tripping.
-- Procedural stereo convolution reverb IR generator (`server/reverbIr.js`: Studio Plate, Warm Room, Spring Vibe, Concert Hall + custom `.wav` IR) shared between Web Audio real-time preview and FFmpeg `afir` offline rendering.
-- Studio One Pro process detector, configurable Win32 hotkey transport trigger, and stability-debounced `Media/` & round-trip directory watcher (`server/studioOne.js`).
-- Zero-install iPhone LAN companion server (`server/lanServer.js` & `server/mobilePage.js`) with HTTP native-4K camera upload, self-signed HTTPS live web-camera sync mode, QR code pairing, and WebSocket bidirectional recording triggers.
-- Automated 6-part end-to-end verification suite (`tests/verify.mjs`).
+- Windows Electron 45 desktop workstation tailored for `Electric Guitar -> Amp -> Power Attenuator -> Audio Interface -> Studio One Pro` paired with iPhone video recording.
+- Two-stage DSP alignment engine (`server/aligner.js`): 500 Hz onset-envelope coarse matching with robust 96th-percentile active-frame normalization (immune to accidental screen taps / stand bumps during quiet headphone sessions) + multi-candidate 4 kHz fine envelope & 16 kHz GCC-PHAT sub-millisecond refinement.
+- Sample-accurate FFmpeg export pipeline (`server/ffmpeg.js`) supporting lossless `-c:v copy` MP4 export, frame-accurate trim encode, automatic H.264 transcoding fallback for VP8/ProRes, and `00:00.000` native-aligned stems bundles (`aligned_video.mp4` + 48 kHz 24-bit `aligned_guitar.wav`) for zero-realign Studio One Pro round-tripping.
+- Procedural stereo convolution reverb IR generator (`server/reverbIr.js`: Studio Plate, Warm Room, Spring Vibe, Concert Hall + custom `.wav` IR) shared with 0.0000 dB parity between Web Audio `ConvolverNode` real-time preview and FFmpeg `afir=dry=1:wet=1:gtype=none` offline rendering, with atomic writes and bounded LRU cache.
+- Studio One Pro persistent UTF-8 PowerShell Win32 transport controller (`SendInput` + foreground focus verification) and stability-debounced `Media/` & round-trip directory watcher (`server/studioOne.js`).
+- Zero-install iPhone LAN companion server (`server/lanServer.js` & `server/mobilePage.js`) with high-entropy pairing tokens, `HttpOnly; SameSite=Strict` cookies, per-request CSP nonces, HTTP native-4K camera upload with failure retry cache, 365-day auto-renewing HTTPS live web-camera mode, and WebSocket heartbeat & `state_sync`.
+- Comprehensive security layer (`server/security.js`): Electron `sandbox: true`, navigation/popup/permission lockdown, frame-validated IPC, local media allowlist, UNC/mixed-slash device-path defense, and standalone CSRF protection.
+- Automated 6-suite verification & regression test suite (`npm run test:all`) + Windows GitHub Actions CI.
+
+### Hardened (Pre-Release V0.0.1 Audit & Feasibility Pass)
+- Resolved all 15 audit issues (`#1`–`#15`) plus 6 Round-1 independent audit findings across security, DSP, FFmpeg `loudnorm` resampling, Studio One round-trip state integrity, Electron 45 `webUtils.getPathForFile` drag-and-drop, and Canvas zoomed-drag stability.
+- Updated `start.bat` to auto-detect Node.js/npm, auto-install missing dependencies on first launch, and pause with readable diagnostics on error.
+- Aligned package version metadata to `0.0.1` and documented the `Node.js >= 22.12.0` runtime requirement for Electron 45.

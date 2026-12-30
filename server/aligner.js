@@ -154,6 +154,38 @@ function highPassFilter(samples, sampleRate, cutoffHz = 180) {
 }
 
 /**
+ * Gently clamps isolated extreme-amplitude click outliers (e.g. a -2 dBFS screen tap on top of
+ * -50 dBFS headphone string bleed) without touching normal guitar dynamics (<= 12x p98).
+ */
+function suppressExtremeClickOutliers(samples) {
+  const stride = Math.max(1, Math.floor(samples.length / 4096));
+  const mags = [];
+  for (let i = 0; i < samples.length; i += stride) {
+    const a = Math.abs(samples[i]);
+    if (a > 1e-7) mags.push(a);
+  }
+  if (mags.length < 32) return samples;
+  mags.sort((a, b) => a - b);
+  const p98 = mags[Math.min(mags.length - 1, Math.floor(mags.length * 0.98))];
+  const limit = p98 * 12;
+  if (!(limit > 0)) return samples;
+  let clipped = false;
+  for (let i = 0; i < samples.length; i++) {
+    if (Math.abs(samples[i]) > limit) {
+      clipped = true;
+      break;
+    }
+  }
+  if (!clipped) return samples;
+  const out = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const v = samples[i];
+    out[i] = v > limit ? limit : v < -limit ? -limit : v;
+  }
+  return out;
+}
+
+/**
  * Builds a hybrid log-energy + positive onset-flux envelope at `envRate` Hz.
  * Highly resilient to amp distortion, cabinet EQ, attenuator compression, and room reverb.
  */
@@ -164,24 +196,39 @@ function buildOnsetEnvelope(samples, sampleRate, envRate = 500) {
   const numFrames = Math.max(1, Math.floor((filtered.length - win) / hop) + 1);
   const logEnergy = new Float64Array(numFrames);
 
-  // Peak-normalize input so quiet iPhone room bleed & hot Studio One WAV are on equal footing
-  let maxAbs = 0;
-  for (let i = 0; i < filtered.length; i++) {
-    const a = Math.abs(filtered[i]);
-    if (a > maxAbs) maxAbs = a;
-  }
-  const scale = maxAbs > 1e-7 ? 1 / maxAbs : 1;
-
+  // Compute per-frame raw RMS first, then normalize by a robust high quantile (96th percentile
+  // of active frames) with outlier capping. Prevents a single accidental screen-tap or stand-bump
+  // transient (-2 dBFS) from crushing quiet headphone-session dry string pick transients (-50 dBFS).
+  const rawRms = new Float64Array(numFrames);
+  let maxRms = 0;
   for (let f = 0; f < numFrames; f++) {
     const start = f * hop;
     const end = Math.min(filtered.length, start + win);
     let sumSq = 0;
     for (let i = start; i < end; i++) {
-      const s = filtered[i] * scale;
+      const s = filtered[i];
       sumSq += s * s;
     }
     const rms = Math.sqrt(sumSq / Math.max(1, end - start));
-    logEnergy[f] = Math.log1p(25 * rms);
+    rawRms[f] = rms;
+    if (rms > maxRms) maxRms = rms;
+  }
+
+  const activeRms = [];
+  for (let f = 0; f < numFrames; f++) {
+    if (rawRms[f] > 1e-7) activeRms.push(rawRms[f]);
+  }
+  let refRms = maxRms;
+  if (activeRms.length >= 20) {
+    activeRms.sort((a, b) => a - b);
+    const qIdx = Math.min(activeRms.length - 1, Math.floor(activeRms.length * 0.96));
+    if (activeRms[qIdx] > 1e-7) refRms = activeRms[qIdx];
+  }
+  const scale = refRms > 1e-7 ? 1 / refRms : 1;
+
+  for (let f = 0; f < numFrames; f++) {
+    const normRms = Math.min(3.0, rawRms[f] * scale);
+    logEnergy[f] = Math.log1p(25 * normRms);
   }
 
   // Positive onset novelty curve (pick attacks) + local energy contrast (immune to global silence-padding boxcar bias)
@@ -566,7 +613,7 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
     }
 
     // 2B: Full-rate 16 kHz GCC-PHAT refinement centered strictly on expectedSliceLagSamples ± 120 ms
-    const hpV = highPassFilter(active.vSlice, sampleRate, 200);
+    const hpV = suppressExtremeClickOutliers(highPassFilter(active.vSlice, sampleRate, 200));
     const hpA = highPassFilter(active.aSlice, sampleRate, 200);
     const phatSearchRadius = Math.round((searchRadiusMs / 1000) * sampleRate);
     const phatCorr = crossCorrelate(hpV, hpA, {
