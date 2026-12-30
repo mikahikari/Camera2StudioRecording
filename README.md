@@ -55,12 +55,15 @@ tone-sync-studio/
 
 ## 环境要求与快速启动
 
-- **运行环境**：Windows 10/11 + **Node.js >= 22.12.0**（FFmpeg 与 FFprobe 已随依赖自动打包，无需单独安装）
-- **一键启动**：直接双击项目根目录下的 `start.bat`（首次运行会自动检测并安装依赖），或在终端运行：
+- **免配置运行（推荐）**：直接从 GitHub Release 下载 **Windows 独立 `.exe` 版本**（无任何 CMD 黑框、无需安装 Node.js）：
+  - `ToneSync-Studio-0.0.1-portable.exe`：单文件免安装便携版，双击即用；
+  - `ToneSync-Studio-Setup-0.0.1.exe`：标准 Windows 安装版，自动创建桌面与开始菜单快捷方式，启动最快。
+- **源码运行与自行打包**：Windows 10/11 + **Node.js >= 22.12.0**（FFmpeg 与 FFprobe 已随依赖自动打包，无需单独安装）：
 
 ```bash
 npm install
-npm start
+npm start          # 开发模式启动桌面端（或双击 start.bat）
+npm run build:exe  # 重新打包 Windows portable.exe 与 Setup.exe（输出到 dist/）
 ```
 
 ## 运行自动化验证测试

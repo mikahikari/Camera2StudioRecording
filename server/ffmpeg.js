@@ -1,11 +1,24 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const ffmpegPath = require('ffmpeg-static');
+const ffmpegStaticPath = require('ffmpeg-static');
 const ffprobeStatic = require('ffprobe-static');
 const { ensureIrWavFile } = require('./reverbIr');
 
-const ffprobePath = ffprobeStatic.path;
+/**
+ * Resolves binary paths unpacked outside Electron's read-only app.asar archive.
+ */
+function resolveUnpackedAsarPath(binaryPath) {
+  if (typeof binaryPath !== 'string') return binaryPath;
+  if (binaryPath.includes('app.asar') && !binaryPath.includes('app.asar.unpacked')) {
+    const unpacked = binaryPath.replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
+    if (fs.existsSync(unpacked)) return unpacked;
+  }
+  return binaryPath;
+}
+
+const ffmpegPath = resolveUnpackedAsarPath(ffmpegStaticPath);
+const ffprobePath = resolveUnpackedAsarPath(ffprobeStatic.path);
 const DEFAULT_MAX_STDERR_BYTES = 256 * 1024;
 const activeProcesses = new Set();
 

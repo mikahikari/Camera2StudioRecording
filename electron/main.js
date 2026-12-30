@@ -21,6 +21,14 @@ const {
 } = require('../server/security');
 
 const RENDERER_INDEX_PATH = path.resolve(__dirname, '..', 'renderer', 'index.html');
+const APP_ICON_PATH = path.resolve(__dirname, '..', 'build', 'icon.png');
+
+function resolveRuntimeBaseDir() {
+  if (app.isPackaged) {
+    return app.getPath('userData');
+  }
+  return path.join(__dirname, '..');
+}
 
 let mainWindow = null;
 let core = null;
@@ -312,7 +320,7 @@ function registerIpc() {
 }
 
 async function createWindow() {
-  mainWindow = new BrowserWindow({
+  const windowOpts = {
     width: 1420,
     height: 900,
     minWidth: 1120,
@@ -326,7 +334,11 @@ async function createWindow() {
       nodeIntegration: false,
       sandbox: true,
     },
-  });
+  };
+  if (fs.existsSync(APP_ICON_PATH)) {
+    windowOpts.icon = APP_ICON_PATH;
+  }
+  mainWindow = new BrowserWindow(windowOpts);
 
   mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
     if (!isTrustedRendererUrl(navigationUrl, RENDERER_INDEX_PATH)) {
@@ -345,24 +357,39 @@ async function createWindow() {
   await mainWindow.loadFile(RENDERER_INDEX_PATH);
 }
 
-app.whenReady().then(async () => {
-  session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
-    callback(false);
-  });
-  session.defaultSession.setPermissionCheckHandler(() => false);
+const enforceSingleInstance = app.isPackaged && !process.env.TONESYNC_ALLOW_MULTI_INSTANCE;
+const gotLock = enforceSingleInstance ? app.requestSingleInstanceLock() : true;
+if (!gotLock) {
+  app.quit();
+} else {
+  if (enforceSingleInstance) {
+    app.on('second-instance', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    });
+  }
 
-  core = new ToneSyncCore({ baseDir: path.join(__dirname, '..') });
-  await startLocalMediaServer();
-  await core.init();
-  seedTrustedPathsFromCore();
-  core.on('event', (ev) => sendToRenderer(ev));
-  registerIpc();
-  await createWindow();
+  app.whenReady().then(async () => {
+    session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+      callback(false);
+    });
+    session.defaultSession.setPermissionCheckHandler(() => false);
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    core = new ToneSyncCore({ baseDir: resolveRuntimeBaseDir() });
+    await startLocalMediaServer();
+    await core.init();
+    seedTrustedPathsFromCore();
+    core.on('event', (ev) => sendToRenderer(ev));
+    registerIpc();
+    await createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
-});
+}
 
 app.on('before-quit', async () => {
   if (core) await core.shutdown();
