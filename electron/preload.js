@@ -1,6 +1,20 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+function getPathForFile(file) {
+  if (!file) return '';
+  if (webUtils && typeof webUtils.getPathForFile === 'function') {
+    try {
+      const resolved = webUtils.getPathForFile(file);
+      if (resolved) return resolved;
+    } catch {
+      // Fall through to legacy File.path fallback if a non-native object is passed
+    }
+  }
+  return typeof file.path === 'string' ? file.path : '';
+}
 
 contextBridge.exposeInMainWorld('toneSyncApi', {
+  getPathForFile,
   getBootstrap: () => ipcRenderer.invoke('tonesync:bootstrap'),
   updateSettings: (patch) => ipcRenderer.invoke('tonesync:update-settings', patch),
   createTake: (name) => ipcRenderer.invoke('tonesync:create-take', name),

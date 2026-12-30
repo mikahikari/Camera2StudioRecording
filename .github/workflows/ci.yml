@@ -19,12 +19,15 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
-      - name: Syntax check core modules
+      - name: Syntax check core and renderer modules
         run: |
           node --check electron/main.js
           node --check electron/preload.js
+          node --check renderer/app.js
+          node --check renderer/audioEngine.js
+          node --check renderer/waveformCanvas.js
           node --check server/aligner.js
           node --check server/appCore.js
           node --check server/ffmpeg.js
@@ -37,3 +40,6 @@ jobs:
 
       - name: Run end-to-end verification suite
         run: npm test
+
+      - name: Run frontend and preload regression tests
+        run: node tests/regression-solver-5.mjs
