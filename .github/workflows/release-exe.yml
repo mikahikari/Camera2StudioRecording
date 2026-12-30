@@ -1,0 +1,49 @@
+name: Build & Upload Windows EXE Release
+
+on:
+  push:
+    tags:
+      - 'V*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing GitHub Release tag to attach Windows .exe assets to'
+        required: true
+        default: 'V0.0.1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run full test suite
+        run: npm run test:all
+
+      - name: Build Windows portable and NSIS installer .exe
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run build:exe
+
+      - name: Upload .exe assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "dist" -Filter "*.exe" | ForEach-Object { $_.FullName }
+          if (-not $files) { throw "No .exe artifacts found in dist/" }
+          gh release upload "$env:RELEASE_TAG" @files --clobber
