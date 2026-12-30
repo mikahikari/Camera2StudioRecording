@@ -22,10 +22,31 @@ const DEFAULT_FX = {
   ambientBleedPct: 0,
 };
 
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const SLEEP_BUFFER = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSync(ms) {
+  const duration = Math.max(0, Math.round(Number(ms) || 0));
+  if (duration <= 0) return;
+  if (SLEEP_BUFFER) {
+    Atomics.wait(SLEEP_BUFFER, 0, 0, duration);
+    return;
+  }
+  const end = Date.now() + duration;
+  while (Date.now() < end) {
+    // Fallback busy-wait if SharedArrayBuffer is unavailable
+  }
+}
+
 class ProjectStore {
-  constructor(dataDir) {
+  constructor(dataDir, { renameRetries = 8, retryDelaysMs = null } = {}) {
     this.dataDir = dataDir;
     this.storePath = path.join(dataDir, 'sessions.json');
+    this.renameRetries = Math.max(1, Number(renameRetries) || 8);
+    this.retryDelaysMs = Array.isArray(retryDelaysMs)
+      ? retryDelaysMs
+      : [15, 30, 50, 80, 120, 180, 250, 350];
+    this.lastCorruptBackupPath = null;
     fs.mkdirSync(dataDir, { recursive: true });
     this.state = this._load();
   }
@@ -47,30 +68,131 @@ class ProjectStore {
     };
   }
 
-  _load() {
+  _normalizeTake(take) {
+    if (!take || typeof take !== 'object') return take;
+    const align = take.alignment && typeof take.alignment === 'object' ? take.alignment : {};
+    return {
+      ...take,
+      alignment: {
+        offsetMs: 0,
+        coarseOffsetMs: 0,
+        manualNudgeMs: 0,
+        postAlignNudgeMs: 0,
+        confidence: null,
+        zScore: null,
+        method: null,
+        reliability: null,
+        locked: false,
+        alignedAt: null,
+        ...align,
+        postAlignNudgeMs: Number(align.postAlignNudgeMs) || 0,
+      },
+    };
+  }
+
+  _backupCorruptStore() {
+    if (!fs.existsSync(this.storePath)) return null;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    let backupPath = `${this.storePath}.corrupt.${stamp}`;
+    if (fs.existsSync(backupPath)) {
+      backupPath = `${backupPath}.${crypto.randomBytes(3).toString('hex')}`;
+    }
     try {
-      if (fs.existsSync(this.storePath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.storePath, 'utf8'));
-        const def = this._defaultState();
-        return {
+      fs.copyFileSync(this.storePath, backupPath);
+      this.lastCorruptBackupPath = backupPath;
+      return backupPath;
+    } catch {
+      try {
+        fs.renameSync(this.storePath, backupPath);
+        this.lastCorruptBackupPath = backupPath;
+        return backupPath;
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  _ensureSettingsDirs(settings, { ignoreErrors = false } = {}) {
+    const ensureOne = (dir) => {
+      if (!dir) return;
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+      } catch (err) {
+        if (!ignoreErrors) throw err;
+      }
+    };
+    ensureOne(settings.roundTripWatchDir);
+    ensureOne(settings.exportDir);
+  }
+
+  _load() {
+    const def = this._defaultState();
+    let loaded = null;
+
+    if (fs.existsSync(this.storePath)) {
+      try {
+        const raw = fs.readFileSync(this.storePath, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('sessions.json 顶层结构不是合法对象');
+        }
+        loaded = {
           settings: { ...def.settings, ...(parsed.settings || {}) },
           activeTakeId: parsed.activeTakeId || null,
-          takes: Array.isArray(parsed.takes) ? parsed.takes : [],
+          takes: Array.isArray(parsed.takes) ? parsed.takes.map((t) => this._normalizeTake(t)) : [],
         };
+      } catch {
+        // Preserve corrupted sessions.json before falling back cleanly
+        this._backupCorruptStore();
+        loaded = def;
       }
-    } catch {
-      // Fall back cleanly if file is corrupted
+    } else {
+      loaded = def;
     }
-    const fresh = this._defaultState();
-    fs.mkdirSync(fresh.settings.roundTripWatchDir, { recursive: true });
-    fs.mkdirSync(fresh.settings.exportDir, { recursive: true });
-    return fresh;
+
+    this._ensureSettingsDirs(loaded.settings, { ignoreErrors: true });
+    return loaded;
+  }
+
+  _persistState(nextState) {
+    const payload = JSON.stringify(nextState, null, 2);
+    const uniqueSuffix = `${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    const tmp = `${this.storePath}.${uniqueSuffix}.tmp`;
+
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.writeFileSync(tmp, payload, 'utf8');
+
+    let lastErr = null;
+    try {
+      for (let attempt = 0; attempt <= this.renameRetries; attempt++) {
+        try {
+          fs.renameSync(tmp, this.storePath);
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (!RETRYABLE_RENAME_CODES.has(err?.code) || attempt >= this.renameRetries) {
+            throw err;
+          }
+          const delay = this.retryDelaysMs[Math.min(attempt, this.retryDelaysMs.length - 1)] || 50;
+          sleepSync(delay);
+        }
+      }
+      if (lastErr) throw lastErr;
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {}
+    }
+  }
+
+  _commitState(nextState) {
+    this._persistState(nextState);
+    this.state = nextState;
+    return this.state;
   }
 
   save() {
-    const tmp = `${this.storePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf8');
-    fs.renameSync(tmp, this.storePath);
+    this._persistState(this.state);
   }
 
   getState() {
@@ -78,23 +200,22 @@ class ProjectStore {
   }
 
   updateSettings(patch) {
-    this.state.settings = { ...this.state.settings, ...patch };
-    if (this.state.settings.roundTripWatchDir) {
-      fs.mkdirSync(this.state.settings.roundTripWatchDir, { recursive: true });
-    }
-    if (this.state.settings.exportDir) {
-      fs.mkdirSync(this.state.settings.exportDir, { recursive: true });
-    }
-    this.save();
+    const nextSettings = { ...this.state.settings, ...patch };
+    // Validate & ensure directories BEFORE mutating in-memory state
+    this._ensureSettingsDirs(nextSettings, { ignoreErrors: false });
+    const nextState = {
+      ...this.state,
+      settings: nextSettings,
+    };
+    this._commitState(nextState);
     return this.state.settings;
   }
 
-  createTake(name = null) {
+  _buildTakeObject(name = null, index = 1) {
     const id = `take_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-    const index = this.state.takes.length + 1;
     const now = new Date();
     const stamp = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
-    const take = {
+    return {
       id,
       name: name || `Take ${String(index).padStart(2, '0')} (${stamp})`,
       createdAt: now.toISOString(),
@@ -111,6 +232,7 @@ class ProjectStore {
         offsetMs: 0,
         coarseOffsetMs: 0,
         manualNudgeMs: 0,
+        postAlignNudgeMs: 0,
         confidence: null,
         zScore: null,
         method: null,
@@ -126,15 +248,26 @@ class ProjectStore {
       stemsBundle: null,
       exports: [],
     };
-    this.state.takes.unshift(take);
-    this.state.activeTakeId = id;
-    this.save();
+  }
+
+  createTake(name = null) {
+    const take = this._buildTakeObject(name, this.state.takes.length + 1);
+    const nextState = {
+      ...this.state,
+      takes: [take, ...this.state.takes],
+      activeTakeId: take.id,
+    };
+    this._commitState(nextState);
     return take;
   }
 
   getActiveTake() {
     if (!this.state.activeTakeId && this.state.takes.length > 0) {
-      this.state.activeTakeId = this.state.takes[0].id;
+      const nextState = {
+        ...this.state,
+        activeTakeId: this.state.takes[0].id,
+      };
+      this._commitState(nextState);
     }
     let take = this.state.takes.find((t) => t.id === this.state.activeTakeId);
     if (!take) {
@@ -146,8 +279,11 @@ class ProjectStore {
   setActiveTake(takeId) {
     const found = this.state.takes.find((t) => t.id === takeId);
     if (!found) throw new Error(`找不到指定 Take: ${takeId}`);
-    this.state.activeTakeId = takeId;
-    this.save();
+    const nextState = {
+      ...this.state,
+      activeTakeId: takeId,
+    };
+    this._commitState(nextState);
     return found;
   }
 
@@ -157,18 +293,37 @@ class ProjectStore {
     const current = this.state.takes[idx];
     const next = typeof updater === 'function' ? updater(current) : { ...current, ...updater };
     next.updatedAt = new Date().toISOString();
-    this.state.takes[idx] = next;
-    this.save();
+    const nextTakes = this.state.takes.slice();
+    nextTakes[idx] = next;
+    const nextState = {
+      ...this.state,
+      takes: nextTakes,
+    };
+    this._commitState(nextState);
     return next;
   }
 
   deleteTake(takeId) {
-    this.state.takes = this.state.takes.filter((t) => t.id !== takeId);
-    if (this.state.activeTakeId === takeId) {
-      this.state.activeTakeId = this.state.takes[0]?.id || null;
+    const remaining = this.state.takes.filter((t) => t.id !== takeId);
+    let nextTakes = remaining;
+    let nextActiveTakeId = this.state.activeTakeId;
+
+    if (remaining.length === 0) {
+      // Coalesce deleting the last take + creating fallback Take 01 into a single atomic save
+      const fallback = this._buildTakeObject('Take 01', 1);
+      nextTakes = [fallback];
+      nextActiveTakeId = fallback.id;
+    } else if (nextActiveTakeId === takeId || !remaining.some((t) => t.id === nextActiveTakeId)) {
+      nextActiveTakeId = remaining[0].id;
     }
-    this.save();
-    return this.getActiveTake();
+
+    const nextState = {
+      ...this.state,
+      takes: nextTakes,
+      activeTakeId: nextActiveTakeId,
+    };
+    this._commitState(nextState);
+    return this.state.takes.find((t) => t.id === this.state.activeTakeId);
   }
 }
 

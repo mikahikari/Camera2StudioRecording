@@ -8,6 +8,7 @@ const {
   renderAlignedAudioWav,
   exportAlignedVideo,
   exportAlignedStemsBundle,
+  killAllActiveProcesses,
 } = require('./ffmpeg');
 const { alignAudioTracks, computeWaveformPeaks } = require('./aligner');
 const { REVERB_PRESETS, ensureIrWavFile } = require('./reverbIr');
@@ -20,8 +21,15 @@ const {
 } = require('./studioOne');
 const { LanCompanionServer } = require('./lanServer');
 
+function isSameFilePath(a, b) {
+  if (!a || !b) return false;
+  const pa = path.resolve(String(a));
+  const pb = path.resolve(String(b));
+  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
 class ToneSyncCore extends EventEmitter {
-  constructor({ baseDir, httpPort = 38470, httpsPort = 38471 } = {}) {
+  constructor({ baseDir, httpPort = 38470, httpsPort = 38471, waveformCacheMaxEntries = 32 } = {}) {
     super();
     this.baseDir = baseDir || path.join(__dirname, '..');
     this.dataDir = path.join(this.baseDir, 'data');
@@ -44,10 +52,13 @@ class ToneSyncCore extends EventEmitter {
       httpsPort,
     });
 
-    this.waveformCache = new Map(); // filePath -> { mtimeMs, peaks, durationSec }
+    this.waveformCache = new Map(); // filePath::buckets -> { mtimeMs, size, peaks, durationSec }
+    this.waveformCacheMaxEntries = Math.max(4, Number(waveformCacheMaxEntries) || 32);
     this.isRecording = false;
     this.studioOneStatus = { running: false };
     this._studioOnePollTimer = null;
+    this._shutdownController = new AbortController();
+    this._isShuttingDown = false;
 
     this._wireEvents();
   }
@@ -80,20 +91,33 @@ class ToneSyncCore extends EventEmitter {
     });
 
     this.lan.on('video-uploaded', async (info) => {
+      if (this._isShuttingDown) return;
       try {
         const take = await this.attachVideo(info.path);
+        if (this._isShuttingDown) return;
         this.emit('event', {
           type: 'iphone-video-uploaded',
           fileName: info.originalName,
           take,
         });
-        // If both video and audio are now present and alignment isn't locked, auto-align!
+        // If both video (with audio) and raw audio are present and alignment isn't locked, auto-align!
         if (take.videoPath && take.rawAudioPath && !take.alignment.locked) {
-          const aligned = await this.runAutoAlign(take.id);
-          this.emit('event', { type: 'auto-aligned', take: aligned });
+          if (take.videoMeta?.hasAudio) {
+            const aligned = await this.runAutoAlign(take.id);
+            if (!this._isShuttingDown) {
+              this.emit('event', { type: 'auto-aligned', take: aligned });
+            }
+          } else {
+            this.emit('event', {
+              type: 'info',
+              message: '导入的视频不包含音频轨道，已跳过自动波形对齐（可使用手动偏移微调）',
+            });
+          }
         }
       } catch (err) {
-        this.emit('event', { type: 'error', message: `导入 iPhone 视频失败: ${err.message}` });
+        if (!this._isShuttingDown) {
+          this.emit('event', { type: 'error', message: `导入 iPhone 视频失败: ${err.message}` });
+        }
       }
     });
 
@@ -142,9 +166,63 @@ class ToneSyncCore extends EventEmitter {
   }
 
   async shutdown() {
+    this._isShuttingDown = true;
+    try {
+      this._shutdownController.abort();
+    } catch {}
+    await killAllActiveProcesses('shutdown');
     this.watcher.stop();
-    if (this._studioOnePollTimer) clearInterval(this._studioOnePollTimer);
+    if (this._studioOnePollTimer) {
+      clearInterval(this._studioOnePollTimer);
+      this._studioOnePollTimer = null;
+    }
+    this.waveformCache.clear();
     await this.lan.stop();
+  }
+
+  _getWaveformCache(cacheKey) {
+    if (!this.waveformCache.has(cacheKey)) return null;
+    const entry = this.waveformCache.get(cacheKey);
+    // Refresh LRU order
+    this.waveformCache.delete(cacheKey);
+    this.waveformCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  _setWaveformCache(cacheKey, entry) {
+    if (this.waveformCache.has(cacheKey)) {
+      this.waveformCache.delete(cacheKey);
+    }
+    this.waveformCache.set(cacheKey, entry);
+    while (this.waveformCache.size > this.waveformCacheMaxEntries) {
+      const oldestKey = this.waveformCache.keys().next().value;
+      this.waveformCache.delete(oldestKey);
+    }
+  }
+
+  _evictWaveformCacheForPaths(paths) {
+    const candidates = (paths || []).filter(Boolean);
+    if (candidates.length === 0 || this.waveformCache.size === 0) return;
+
+    const takes = this.store.getState().takes || [];
+    const stillReferenced = (filePath) =>
+      takes.some(
+        (t) =>
+          isSameFilePath(t.videoPath, filePath) ||
+          isSameFilePath(t.rawAudioPath, filePath) ||
+          isSameFilePath(t.processedAudioPath, filePath)
+      );
+
+    for (const filePath of candidates) {
+      if (stillReferenced(filePath)) continue;
+      for (const key of Array.from(this.waveformCache.keys())) {
+        const sepIdx = key.lastIndexOf('::');
+        const keyPath = sepIdx !== -1 ? key.slice(0, sepIdx) : key;
+        if (isSameFilePath(keyPath, filePath)) {
+          this.waveformCache.delete(key);
+        }
+      }
+    }
   }
 
   async getFullSnapshot() {
@@ -195,7 +273,13 @@ class ToneSyncCore extends EventEmitter {
   }
 
   deleteTake(takeId) {
-    return this.store.deleteTake(takeId);
+    const existing = this.store.getState().takes.find((t) => t.id === takeId);
+    const pathsToCheck = existing
+      ? [existing.videoPath, existing.rawAudioPath, existing.processedAudioPath]
+      : [];
+    const active = this.store.deleteTake(takeId);
+    this._evictWaveformCacheForPaths(pathsToCheck);
+    return active;
   }
 
   renameTake(takeId, name) {
@@ -203,68 +287,225 @@ class ToneSyncCore extends EventEmitter {
   }
 
   async attachVideo(filePath, takeId = null) {
-    const meta = await probeMedia(filePath);
+    const meta = await probeMedia(filePath, { signal: this._shutdownController.signal });
     if (!meta.hasVideo) {
       throw new Error('所选文件不包含视频轨道');
     }
+    if (!Number.isFinite(meta.durationSec) || meta.durationSec <= 0) {
+      throw new Error('无法读取所选视频的有效时长，文件可能为空或已损坏');
+    }
     const targetId = takeId || this.store.getActiveTake().id;
-    return this.store.updateTake(targetId, (t) => ({
-      ...t,
-      videoPath: filePath,
-      videoMeta: meta,
-      trim: {
-        startSec: 0,
-        endSec: meta.durationSec,
-      },
-    }));
+    const prevTake = this.store.getState().takes.find((t) => t.id === targetId);
+    const prevPaths = [];
+
+    const updated = this.store.updateTake(targetId, (t) => {
+      const videoChanged = Boolean(t.videoPath && !isSameFilePath(t.videoPath, filePath));
+      const staleStems = Boolean(
+        t.stemsBundle &&
+        (!t.stemsBundle.sourceVideoPath || !isSameFilePath(t.stemsBundle.sourceVideoPath, filePath))
+      );
+      if (videoChanged && t.videoPath) prevPaths.push(t.videoPath);
+
+      const invalidatePreAligned = videoChanged && t.activeAudioSource === 'processed_pre_aligned';
+      if (invalidatePreAligned && t.processedAudioPath) prevPaths.push(t.processedAudioPath);
+
+      return {
+        ...t,
+        videoPath: filePath,
+        videoMeta: meta,
+        trim: {
+          startSec: 0,
+          endSec: meta.durationSec,
+        },
+        stemsBundle: videoChanged || staleStems ? null : t.stemsBundle,
+        processedAudioPath: invalidatePreAligned ? null : t.processedAudioPath,
+        processedAudioMeta: invalidatePreAligned ? null : t.processedAudioMeta,
+        activeAudioSource: invalidatePreAligned ? 'raw' : t.activeAudioSource,
+        alignment:
+          videoChanged || staleStems
+            ? {
+                ...t.alignment,
+                locked: false,
+                postAlignNudgeMs: 0,
+              }
+            : t.alignment,
+      };
+    });
+
+    if (prevPaths.length > 0 && prevTake) {
+      this._evictWaveformCacheForPaths(prevPaths);
+    }
+    return updated;
   }
 
   async attachRawAudio(filePath, takeId = null) {
-    const meta = await probeMedia(filePath);
+    const meta = await probeMedia(filePath, { signal: this._shutdownController.signal });
     if (!meta.hasAudio) {
       throw new Error('所选文件不包含音频轨道');
     }
     const targetId = takeId || this.store.getActiveTake().id;
-    return this.store.updateTake(targetId, (t) => ({
-      ...t,
-      rawAudioPath: filePath,
-      rawAudioMeta: meta,
-      activeAudioSource: t.processedAudioPath ? t.activeAudioSource : 'raw',
-    }));
+    const prevPaths = [];
+
+    const updated = this.store.updateTake(targetId, (t) => {
+      const audioChanged = Boolean(t.rawAudioPath && !isSameFilePath(t.rawAudioPath, filePath));
+      const staleStems = Boolean(
+        t.stemsBundle &&
+        t.stemsBundle.sourceAudioPath &&
+        !isSameFilePath(t.stemsBundle.sourceAudioPath, filePath)
+      );
+      if (audioChanged) {
+        if (t.rawAudioPath) prevPaths.push(t.rawAudioPath);
+        if (t.processedAudioPath) prevPaths.push(t.processedAudioPath);
+      }
+
+      return {
+        ...t,
+        rawAudioPath: filePath,
+        rawAudioMeta: meta,
+        stemsBundle: audioChanged || staleStems ? null : t.stemsBundle,
+        processedAudioPath: audioChanged ? null : t.processedAudioPath,
+        processedAudioMeta: audioChanged ? null : t.processedAudioMeta,
+        activeAudioSource: audioChanged ? 'raw' : (t.processedAudioPath ? t.activeAudioSource : 'raw'),
+        alignment:
+          audioChanged || staleStems
+            ? {
+                ...t.alignment,
+                locked: false,
+                postAlignNudgeMs: 0,
+              }
+            : t.alignment,
+      };
+    });
+
+    if (prevPaths.length > 0) {
+      this._evictWaveformCacheForPaths(prevPaths);
+    }
+    return updated;
+  }
+
+  _hasValidStemsBundleForTake(take) {
+    if (!take || !take.stemsBundle) return false;
+    if (!(Number(take.stemsBundle.durationSec) > 0)) return false;
+    if (take.stemsBundle.sourceVideoPath && take.videoPath) {
+      if (!isSameFilePath(take.stemsBundle.sourceVideoPath, take.videoPath)) return false;
+    } else if (take.stemsBundle.manifestPath && take.videoPath && fs.existsSync(take.stemsBundle.manifestPath)) {
+      try {
+        const manifest = JSON.parse(fs.readFileSync(take.stemsBundle.manifestPath, 'utf8'));
+        if (manifest.originalVideoPath && !isSameFilePath(manifest.originalVideoPath, take.videoPath)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    if (take.stemsBundle.sourceAudioPath && take.rawAudioPath) {
+      if (!isSameFilePath(take.stemsBundle.sourceAudioPath, take.rawAudioPath)) return false;
+    }
+    return true;
+  }
+
+  async _detectProcessedAudioMode(take, filePath, meta) {
+    const hasValidStems = this._hasValidStemsBundleForTake(take);
+    if (!hasValidStems) {
+      return 'processed_apply_offset';
+    }
+
+    const stemDur = Number(take.stemsBundle.durationSec) || 0;
+    // Allow generous positive tail tolerance (+8.0s) for Studio One reverb/delay tails
+    const matchesStemWithTail =
+      meta.durationSec >= stemDur - 0.35 && meta.durationSec <= stemDur + 8.0;
+
+    let mode = matchesStemWithTail ? 'processed_pre_aligned' : 'processed_apply_offset';
+
+    // Optional fast cross-correlation check against exported 00:00 stem WAV to disambiguate
+    // unaligned raw exports or extra-long (>8s) reverb tails without breaking synthetic/silent test files.
+    const stemWavPath = take.stemsBundle.alignedWavPath;
+    if (stemWavPath && fs.existsSync(stemWavPath) && !isSameFilePath(stemWavPath, filePath)) {
+      try {
+        const stemPcm = await extractMonoPcm(stemWavPath, 16000, {
+          maxDurationSec: 45,
+          signal: this._shutdownController.signal,
+        });
+        const procPcm = await extractMonoPcm(filePath, 16000, {
+          maxDurationSec: 45,
+          signal: this._shutdownController.signal,
+        });
+        let maxStem = 0;
+        let maxProc = 0;
+        for (let i = 0; i < stemPcm.length; i += 8) {
+          const v = Math.abs(stemPcm[i]);
+          if (v > maxStem) maxStem = v;
+        }
+        for (let i = 0; i < procPcm.length; i += 8) {
+          const v = Math.abs(procPcm[i]);
+          if (v > maxProc) maxProc = v;
+        }
+        if (maxStem > 1e-4 && maxProc > 1e-4 && stemPcm.length >= 4000 && procPcm.length >= 4000) {
+          const corr = alignAudioTracks(stemPcm, procPcm, { sampleRate: 16000 });
+          if (corr.reliability === 'high' && corr.confidence >= 75) {
+            if (Math.abs(corr.offsetMs) <= 15) {
+              mode = 'processed_pre_aligned';
+            } else {
+              const bakedOffset =
+                Number(take.stemsBundle.bakedOffsetMs ?? (take.alignment?.offsetMs || 0) + (take.alignment?.manualNudgeMs || 0));
+              const trimStartMs = (Number(take.stemsBundle.trimStartSec) || 0) * 1000;
+              const expectedRawOffsetVsStem = bakedOffset - trimStartMs;
+              if (Math.abs(corr.offsetMs) > 25 && Math.abs(corr.offsetMs - expectedRawOffsetVsStem) <= 25) {
+                mode = 'processed_apply_offset';
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall back cleanly to duration-with-tail heuristic
+      }
+    }
+
+    return mode;
   }
 
   /**
    * Attaches externally processed WAV (e.g., after adding reverb/EQ in Studio One Pro).
-   * Automatically detects whether it was derived from the 00:00-aligned stem (duration matches video)
+   * Automatically detects whether it was derived from the 00:00-aligned stem (allowing reverb tails)
    * or directly from the original Studio One raw track (needs locked offsetMs).
    */
   async attachProcessedAudio(filePath, takeId = null, explicitMode = null) {
-    const meta = await probeMedia(filePath);
+    if (explicitMode && !['processed_pre_aligned', 'processed_apply_offset'].includes(explicitMode)) {
+      throw new Error(`无效的回填音频源模式: ${explicitMode}`);
+    }
+    const meta = await probeMedia(filePath, { signal: this._shutdownController.signal });
     if (!meta.hasAudio) {
       throw new Error('所选回填文件不包含音频轨道');
     }
     const targetId = takeId || this.store.getActiveTake().id;
-    return this.store.updateTake(targetId, (t) => {
-      let mode = explicitMode;
-      if (!mode) {
-        const stemDur = t.stemsBundle?.durationSec;
-        const vidDur = t.videoMeta?.durationSec;
-        const rawDur = t.rawAudioMeta?.durationSec;
-        if (stemDur && Math.abs(meta.durationSec - stemDur) <= 0.35) {
-          mode = 'processed_pre_aligned';
-        } else if (vidDur && (!rawDur || Math.abs(meta.durationSec - vidDur) < Math.abs(meta.durationSec - rawDur))) {
-          mode = Math.abs(meta.durationSec - vidDur) <= 0.35 ? 'processed_pre_aligned' : 'processed_apply_offset';
-        } else {
-          mode = 'processed_apply_offset';
-        }
-      }
-      return {
-        ...t,
-        processedAudioPath: filePath,
-        processedAudioMeta: meta,
-        activeAudioSource: mode,
-      };
-    });
+    const currentTake = this.store.getState().takes.find((t) => t.id === targetId);
+    if (!currentTake) throw new Error(`找不到 Take: ${targetId}`);
+
+    const mode = explicitMode || (await this._detectProcessedAudioMode(currentTake, filePath, meta));
+    const prevProcessed =
+      currentTake.processedAudioPath && !isSameFilePath(currentTake.processedAudioPath, filePath)
+        ? currentTake.processedAudioPath
+        : null;
+
+    const updated = this.store.updateTake(targetId, (t) => ({
+      ...t,
+      processedAudioPath: filePath,
+      processedAudioMeta: meta,
+      activeAudioSource: mode,
+      alignment:
+        mode === 'processed_pre_aligned'
+          ? {
+              ...t.alignment,
+              // Reset independent post-alignment nudge; preserve manualNudgeMs for raw/apply_offset modes
+              postAlignNudgeMs: 0,
+            }
+          : t.alignment,
+    }));
+
+    if (prevProcessed) {
+      this._evictWaveformCacheForPaths([prevProcessed]);
+    }
+    return updated;
   }
 
   setActiveAudioSource(takeId, mode) {
@@ -278,15 +519,16 @@ class ToneSyncCore extends EventEmitter {
 
   getEffectiveAudioAndOffset(take) {
     if (take.activeAudioSource === 'processed_pre_aligned' && take.processedAudioPath) {
+      // Only apply post-alignment micro-nudge (never double-apply pre-export manualNudgeMs!)
       return {
         audioPath: take.processedAudioPath,
-        offsetMs: Number((take.alignment.manualNudgeMs || 0).toFixed(2)),
+        offsetMs: Number((take.alignment?.postAlignNudgeMs || 0).toFixed(2)),
         usingProcessed: true,
         applyBuiltInFx: false,
       };
     }
     if (take.activeAudioSource === 'processed_apply_offset' && take.processedAudioPath) {
-      const totalOffset = (take.alignment.offsetMs || 0) + (take.alignment.manualNudgeMs || 0);
+      const totalOffset = (take.alignment?.offsetMs || 0) + (take.alignment?.manualNudgeMs || 0);
       return {
         audioPath: take.processedAudioPath,
         offsetMs: Number(totalOffset.toFixed(2)),
@@ -294,7 +536,7 @@ class ToneSyncCore extends EventEmitter {
         applyBuiltInFx: false,
       };
     }
-    const totalOffset = (take.alignment.offsetMs || 0) + (take.alignment.manualNudgeMs || 0);
+    const totalOffset = (take.alignment?.offsetMs || 0) + (take.alignment?.manualNudgeMs || 0);
     return {
       audioPath: take.rawAudioPath,
       offsetMs: Number(totalOffset.toFixed(2)),
@@ -307,18 +549,19 @@ class ToneSyncCore extends EventEmitter {
     if (!filePath || !fs.existsSync(filePath)) return null;
     const st = fs.statSync(filePath);
     const cacheKey = `${filePath}::${buckets}`;
-    const cached = this.waveformCache.get(cacheKey);
-    if (cached && cached.mtimeMs === st.mtimeMs) {
+    const cached = this._getWaveformCache(cacheKey);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
       return cached;
     }
-    const pcm = await extractMonoPcm(filePath, 16000);
+    const pcm = await extractMonoPcm(filePath, 16000, { signal: this._shutdownController.signal });
     const peaks = computeWaveformPeaks(pcm, buckets);
     const entry = {
       mtimeMs: st.mtimeMs,
+      size: st.size,
       durationSec: Number((pcm.length / 16000).toFixed(4)),
       peaks,
     };
-    this.waveformCache.set(cacheKey, entry);
+    this._setWaveformCache(cacheKey, entry);
     return entry;
   }
 
@@ -343,21 +586,29 @@ class ToneSyncCore extends EventEmitter {
       throw new Error('请先导入或从 Studio One 抓取吉他音频 WAV');
     }
 
-    const [videoPcm, audioPcm] = await Promise.all([
-      extractMonoPcm(take.videoPath, 16000),
-      extractMonoPcm(take.rawAudioPath, 16000),
-    ]);
+    const videoMeta = take.videoMeta || (await probeMedia(take.videoPath, { signal: this._shutdownController.signal }));
+    if (!videoMeta.hasAudio) {
+      throw new Error('所选视频文件不包含音频轨道，无法进行自动波形对齐（请使用手动偏移微调或导入含参考音轨的原视频）');
+    }
+    if (take.rawAudioMeta && !take.rawAudioMeta.hasAudio) {
+      throw new Error('所选吉他音频文件不包含有效音频轨道，无法自动对齐');
+    }
 
-    // Populate waveform cache immediately while PCM is already in memory
+    // Decode sequentially to halve peak PCM memory on long recordings
+    const videoPcm = await extractMonoPcm(take.videoPath, 16000, { signal: this._shutdownController.signal });
     const vSt = fs.statSync(take.videoPath);
-    const aSt = fs.statSync(take.rawAudioPath);
-    this.waveformCache.set(`${take.videoPath}::1400`, {
+    this._setWaveformCache(`${take.videoPath}::1400`, {
       mtimeMs: vSt.mtimeMs,
+      size: vSt.size,
       durationSec: Number((videoPcm.length / 16000).toFixed(4)),
       peaks: computeWaveformPeaks(videoPcm, 1400),
     });
-    this.waveformCache.set(`${take.rawAudioPath}::1400`, {
+
+    const audioPcm = await extractMonoPcm(take.rawAudioPath, 16000, { signal: this._shutdownController.signal });
+    const aSt = fs.statSync(take.rawAudioPath);
+    this._setWaveformCache(`${take.rawAudioPath}::1400`, {
       mtimeMs: aSt.mtimeMs,
+      size: aSt.size,
       durationSec: Number((audioPcm.length / 16000).toFixed(4)),
       peaks: computeWaveformPeaks(audioPcm, 1400),
     });
@@ -370,6 +621,7 @@ class ToneSyncCore extends EventEmitter {
         offsetMs: result.offsetMs,
         coarseOffsetMs: result.coarseOffsetMs,
         manualNudgeMs: 0,
+        postAlignNudgeMs: 0,
         confidence: result.confidence,
         zScore: result.zScore,
         peakRatio: result.peakRatio,
@@ -402,13 +654,44 @@ class ToneSyncCore extends EventEmitter {
   }
 
   updateTrim(takeId, trimPatch) {
-    return this.store.updateTake(takeId, (t) => ({
-      ...t,
-      trim: {
+    return this.store.updateTake(takeId, (t) => {
+      const merged = {
         ...t.trim,
         ...trimPatch,
-      },
-    }));
+      };
+      const startSec = Number(merged.startSec ?? 0);
+      if (!Number.isFinite(startSec) || startSec < 0) {
+        throw new Error(`裁切起始时间无效: ${merged.startSec}`);
+      }
+      const videoDur = Number(t.videoMeta?.durationSec) || 0;
+      if (videoDur > 0 && startSec >= videoDur) {
+        throw new Error(`裁切起始时间 (${startSec.toFixed(2)}s) 不能大于或等于视频总时长 (${videoDur.toFixed(2)}s)`);
+      }
+
+      let endSec = merged.endSec;
+      if (endSec !== null && endSec !== undefined && endSec !== '') {
+        endSec = Number(endSec);
+        if (!Number.isFinite(endSec)) {
+          throw new Error(`裁切结束时间无效: ${merged.endSec}`);
+        }
+        if (videoDur > 0) {
+          endSec = Math.min(videoDur, endSec);
+        }
+        if (endSec <= startSec) {
+          throw new Error(`裁切结束时间 (${endSec.toFixed(2)}s) 必须大于起始时间 (${startSec.toFixed(2)}s)`);
+        }
+      } else {
+        endSec = videoDur > 0 ? videoDur : null;
+      }
+
+      return {
+        ...t,
+        trim: {
+          startSec: Number(startSec.toFixed(4)),
+          endSec: endSec !== null ? Number(endSec.toFixed(4)) : null,
+        },
+      };
+    });
   }
 
   getReverbIrFile({ presetId, decaySec, preDelayMs, customIrPath }) {
@@ -477,13 +760,21 @@ class ToneSyncCore extends EventEmitter {
       bundleDir,
       baseName: safeName,
       irCacheDir: this.irCacheDir,
+      signal: this._shutdownController.signal,
     });
 
     const updated = this.store.updateTake(take.id, (t) => ({
       ...t,
-      alignment: { ...t.alignment, locked: true },
+      alignment: {
+        ...t.alignment,
+        locked: true,
+        postAlignNudgeMs: 0,
+      },
       stemsBundle: {
         ...res,
+        sourceVideoPath: take.videoPath,
+        sourceAudioPath: take.rawAudioPath,
+        bakedOffsetMs: Number(totalOffsetMs.toFixed(2)),
         exportedAt: new Date().toISOString(),
       },
     }));
@@ -505,17 +796,63 @@ class ToneSyncCore extends EventEmitter {
     const outDir = options.outputDir || settings.exportDir || this.exportsDir;
     const outFile = options.outputPath || path.join(outDir, `${safeName}_Synced_${stamp}.mp4`);
 
-    // If round-tripping with pre-aligned stem + stemsBundle aligned video exists and videoMode is copy,
-    // use stemsBundle.alignedVideoPath if trimMode was trim_encode, otherwise original videoPath
+    const requestedMode = options.videoMode || 'copy';
     let videoInput = take.videoPath;
-    let videoMode = options.videoMode || 'copy';
+    let videoMode = requestedMode;
+    let trimStartSec = take.trim?.startSec || 0;
+    let trimEndSec = take.trim?.endSec ?? null;
+    let exportOffsetMs = eff.offsetMs;
+
+    // Only reuse stemsBundle.alignedVideoPath when stemsBundle is valid for the CURRENT video
+    // and its trim range matches the user's requested export mode/range.
     if (
       take.activeAudioSource === 'processed_pre_aligned' &&
+      this._hasValidStemsBundleForTake(take) &&
       take.stemsBundle?.alignedVideoPath &&
       fs.existsSync(take.stemsBundle.alignedVideoPath)
     ) {
-      videoInput = take.stemsBundle.alignedVideoPath;
-      videoMode = 'copy';
+      const bundle = take.stemsBundle;
+      const bundleTrimMode = bundle.trimMode || 'copy';
+      const bundleStart = Number(bundle.trimStartSec) || 0;
+      const bundleEnd = Number(bundle.trimEndSec) || Number(take.videoMeta?.durationSec) || Number(bundle.durationSec) || 0;
+      const reqStart = Number(trimStartSec) || 0;
+      const reqEnd = trimEndSec !== null && trimEndSec !== undefined ? Number(trimEndSec) : (Number(take.videoMeta?.durationSec) || bundleEnd);
+
+      if (bundleTrimMode === 'copy') {
+        if (requestedMode === 'copy') {
+          videoInput = bundle.alignedVideoPath;
+          videoMode = 'copy';
+          trimStartSec = 0;
+          trimEndSec = null;
+        } else {
+          // User exported full-length stems then chose trim_encode: preserve trim_encode on original video
+          // and trim both video & pre-aligned audio synchronously!
+          videoInput = take.videoPath;
+          videoMode = 'trim_encode';
+        }
+      } else {
+        // Stems bundle was itself pre-trimmed to [bundleStart, bundleEnd]
+        const sameTrim =
+          Math.abs(reqStart - bundleStart) <= 0.02 &&
+          Math.abs(reqEnd - bundleEnd) <= 0.02;
+        if (requestedMode === 'copy' || (requestedMode === 'trim_encode' && sameTrim)) {
+          videoInput = bundle.alignedVideoPath;
+          videoMode = 'copy';
+          trimStartSec = 0;
+          trimEndSec = null;
+        } else if (reqStart >= bundleStart - 0.02 && reqEnd <= bundleEnd + 0.02) {
+          // Requested trim is a sub-range inside the pre-trimmed bundle
+          videoInput = bundle.alignedVideoPath;
+          videoMode = 'trim_encode';
+          trimStartSec = Math.max(0, reqStart - bundleStart);
+          trimEndSec = Math.max(0, reqEnd - bundleStart);
+        } else {
+          // Requested trim extends outside the bundle; anchor pre-aligned WAV at bundleStart on original video
+          videoInput = take.videoPath;
+          videoMode = 'trim_encode';
+          exportOffsetMs = eff.offsetMs + bundleStart * 1000;
+        }
+      }
     }
 
     const fxForExport = eff.applyBuiltInFx ? take.fx : { enabled: false };
@@ -524,15 +861,16 @@ class ToneSyncCore extends EventEmitter {
     const res = await exportAlignedVideo({
       videoPath: videoInput,
       audioPath: eff.audioPath,
-      offsetMs: eff.offsetMs,
+      offsetMs: exportOffsetMs,
       videoMode,
-      trimStartSec: take.trim?.startSec || 0,
-      trimEndSec: take.trim?.endSec || null,
+      trimStartSec,
+      trimEndSec,
       fx: fxForExport,
       ambientBleedPct,
       outputPath: outFile,
       irCacheDir: this.irCacheDir,
       onProgress,
+      signal: this._shutdownController.signal,
     });
 
     const record = {

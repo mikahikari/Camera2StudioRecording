@@ -93,9 +93,10 @@ function mediaUrl(filePath) {
 function getEffectiveAudio(take) {
   if (!take) return { path: null, offsetMs: 0, usingProcessed: false };
   const nudge = Number(take.alignment?.manualNudgeMs) || 0;
+  const postNudge = Number(take.alignment?.postAlignNudgeMs) || 0;
   const base = Number(take.alignment?.offsetMs) || 0;
   if (take.activeAudioSource === 'processed_pre_aligned' && take.processedAudioPath) {
-    return { path: take.processedAudioPath, offsetMs: nudge, usingProcessed: true };
+    return { path: take.processedAudioPath, offsetMs: postNudge, usingProcessed: true };
   }
   if (take.activeAudioSource === 'processed_apply_offset' && take.processedAudioPath) {
     return { path: take.processedAudioPath, offsetMs: base + nudge, usingProcessed: true };
@@ -546,7 +547,7 @@ async function applyOffsetChange(newTotalMs) {
   if (!take) return;
   let patch;
   if (take.activeAudioSource === 'processed_pre_aligned') {
-    patch = { manualNudgeMs: Number(newTotalMs.toFixed(2)) };
+    patch = { postAlignNudgeMs: Number(newTotalMs.toFixed(2)) };
   } else {
     const base = Number(take.alignment?.offsetMs) || 0;
     patch = { manualNudgeMs: Number((newTotalMs - base).toFixed(2)) };
