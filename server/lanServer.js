@@ -139,7 +139,7 @@ async function ensureSelfSignedCert(certDir, lanIps, { days = CERT_VALIDITY_DAYS
     { type: 2, value: 'localhost' },
     ...ipList.map((ip) => ({ type: 7, ip })),
   ];
-  const attrs = [{ name: 'commonName', value: 'ToneSync Studio LAN' }];
+  const attrs = [{ name: 'commonName', value: 'Camera2StudioRecording LAN' }];
   const generated = await Promise.resolve(
     selfsigned.generate(attrs, {
       days,
@@ -470,7 +470,7 @@ class LanCompanionServer extends EventEmitter {
               'Content-Type': 'text/plain; charset=utf-8',
               ...BASE_SECURITY_HEADERS,
             });
-            res.end('Unauthorized: 请通过 ToneSync Studio 桌面端二维码完成配对后再访问');
+            res.end('Unauthorized: 请通过 Camera2StudioRecording 桌面端二维码完成配对后再访问');
           }
           return;
         }

@@ -281,7 +281,7 @@ async function runTests() {
       }).on('error', reject);
     });
     assert.equal(httpHtml.status, 200);
-    assert.ok(httpHtml.data.includes('ToneSync Studio'), 'Mobile companion HTML must load');
+    assert.ok(httpHtml.data.includes('Camera2StudioRecording'), 'Mobile companion HTML must load');
 
     const httpsHealth = await new Promise((resolve, reject) => {
       https.get(

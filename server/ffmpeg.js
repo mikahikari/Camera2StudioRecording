@@ -879,7 +879,7 @@ async function exportAlignedVideo({
  * Exports a Studio One Pro / NLE Native-Aligned Stems Bundle:
  *   1. `<name>_aligned_video.mp4` (lossless or H.264 fallback video starting at 00:00.000)
  *   2. `<name>_aligned_guitar.wav` (48kHz 24-bit WAV sample-accurately aligned to video 00:00.000)
- *   3. `sync_manifest.json` (metadata for zero-realign round-trip back into ToneSync Studio)
+ *   3. `sync_manifest.json` (metadata for zero-realign round-trip back into Camera2StudioRecording)
  */
 async function exportAlignedStemsBundle({
   videoPath,
@@ -976,7 +976,7 @@ async function exportAlignedStemsBundle({
     alignedDurationSec: Number(clipDur.toFixed(4)),
     videoTranscoded,
     notice,
-    note: 'aligned_video.mp4 与 aligned_guitar.wav 已严格从 00:00.000 原生对齐。将 aligned_guitar.wav 拖入 Studio One Pro 添加混响/EQ 并导出等长或带混响尾音的 WAV 后，直接回填到 ToneSync Studio 即可零对轨无损合成。',
+    note: 'aligned_video.mp4 与 aligned_guitar.wav 已严格从 00:00.000 原生对齐。将 aligned_guitar.wav 拖入 Studio Pro / Studio One Pro 添加混响/EQ 并导出等长或带混响尾音的 WAV 后，直接回填到 Camera2StudioRecording 即可零对轨无损合成。',
   };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 

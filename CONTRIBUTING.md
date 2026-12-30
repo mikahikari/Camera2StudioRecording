@@ -1,11 +1,11 @@
-# Contributing to ToneSync Studio
+# Contributing to Camera2StudioRecording
 
-感谢参与 **ToneSync Studio** 的开发与代码审查！
+感谢参与 **Camera2StudioRecording** 的开发与代码审查！
 
 ## 开发环境要求
 
 - **Node.js >= 22.12.0**（Electron `45.8.2` 硬性运行要求）
-- Windows 10/11（用于完整验证 Electron 窗口、Studio One Pro 快捷键控制及 Win32 进程检测）
+- Windows 10/11（用于完整验证 Electron 窗口、Studio Pro 8 / Studio One Pro 快捷键控制及 Win32 进程检测）
 - FFmpeg / FFprobe 已通过 `ffmpeg-static` 和 `ffprobe-static` 自动打包，无需手动安装
 
 ## 本地运行与测试

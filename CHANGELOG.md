@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to **ToneSync Studio** will be documented in this file.
+All notable changes to **Camera2StudioRecording** (formerly ToneSync Studio) will be documented in this file.
+
+## [Unreleased]
+
+### Changed
+- **项目与产物名称统一更名为 `Camera2StudioRecording`**：同步更新 Git 仓库名称、npm 包名（`camera2studiorecording`）、Electron 应用名与 `appId`（`com.camera2studiorecording.app`）、Windows 安装包与便携版文件名（`Camera2StudioRecording-Setup-*.exe` / `Camera2StudioRecording-*-portable.exe`）、桌面窗口与 iPhone 扫码页标题、局域网证书 CN、启动脚本及全套项目文档。
 
 ## [0.0.3] - 2026-12-30
 

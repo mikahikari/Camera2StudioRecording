@@ -2,7 +2,7 @@
 
 ## Scope & Threat Model
 
-ToneSync Studio runs a local HTTP/HTTPS LAN companion server (`server/lanServer.js`) for pairing with an iPhone on the user's private Wi-Fi network, plus a loopback-only local media streaming server (`electron/main.js`) bound strictly to `127.0.0.1` with a per-session random token.
+Camera2StudioRecording runs a local HTTP/HTTPS LAN companion server (`server/lanServer.js`) for pairing with an iPhone on the user's private Wi-Fi network, plus a loopback-only local media streaming server (`electron/main.js`) bound strictly to `127.0.0.1` with a per-session random token.
 
 ## Reporting a Vulnerability
 

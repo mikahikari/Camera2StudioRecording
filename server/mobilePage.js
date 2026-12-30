@@ -28,7 +28,7 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = 
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>ToneSync iPhone 拍摄端</title>
+  <title>Camera2StudioRecording iPhone 拍摄端</title>
   <style>
     :root {
       --bg: #111215;
@@ -136,7 +136,7 @@ function renderMobileCompanionHtml({ httpsUrl, httpUrl, isHttps, pairingToken = 
 </head>
 <body>
   <div class="topbar">
-    <div class="brand">ToneSync Studio</div>
+    <div class="brand">Camera2StudioRecording</div>
     <div class="conn">
       <span class="dot" id="wsDot"></span>
       <span id="wsText">连接中...</span>

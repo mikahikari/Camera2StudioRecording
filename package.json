@@ -1,5 +1,5 @@
 {
-  "name": "tone-sync-studio",
+  "name": "camera2studiorecording",
   "version": "0.0.3",
   "author": "mikahikari",
   "description": "Windows 桌面电吉他音画同录与毫秒级自动对轨工作站（适配 Studio Pro 8 / Studio One Pro + iPhone）",
@@ -18,8 +18,8 @@
     "server:only": "node server/standalone.js"
   },
   "build": {
-    "appId": "com.tonesync.studio",
-    "productName": "ToneSync Studio",
+    "appId": "com.camera2studiorecording.app",
+    "productName": "Camera2StudioRecording",
     "directories": {
       "buildResources": "build",
       "output": "dist"
@@ -55,18 +55,18 @@
           ]
         }
       ],
-      "artifactName": "ToneSync-Studio-${version}-${os}-${arch}-${target}.${ext}"
+      "artifactName": "Camera2StudioRecording-${version}-${os}-${arch}-${target}.${ext}"
     },
     "portable": {
-      "artifactName": "ToneSync-Studio-${version}-portable.exe"
+      "artifactName": "Camera2StudioRecording-${version}-portable.exe"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "ToneSync Studio",
-      "artifactName": "ToneSync-Studio-Setup-${version}.exe"
+      "shortcutName": "Camera2StudioRecording",
+      "artifactName": "Camera2StudioRecording-Setup-${version}.exe"
     }
   },
   "dependencies": {

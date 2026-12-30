@@ -1,5 +1,5 @@
 /**
- * Generates ToneSync Studio desktop icons (build/icon.png 256x256 and build/icon.ico multi-size)
+ * Generates Camera2StudioRecording desktop icons (build/icon.png 256x256 and build/icon.ico multi-size)
  * using zero external dependencies (Node built-in zlib + raw PNG/ICO encoding).
  */
 import fs from 'node:fs';

@@ -326,7 +326,7 @@ async function createWindow() {
     minWidth: 1120,
     minHeight: 720,
     backgroundColor: '#121316',
-    title: 'ToneSync Studio — 电吉他音画同录与毫秒对轨工作站',
+    title: 'Camera2StudioRecording — 电吉他音画同录与毫秒对轨工作站',
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

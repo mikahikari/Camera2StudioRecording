@@ -470,7 +470,7 @@ async function startStandaloneServer({
 
 if (require.main === module) {
   startStandaloneServer().then(({ authenticatedUrl }) => {
-    console.log(`ToneSync Studio standalone preview listening at ${authenticatedUrl}`);
+    console.log(`Camera2StudioRecording standalone preview listening at ${authenticatedUrl}`);
   });
 }
 
