@@ -1,0 +1,23 @@
+# Contributing to ToneSync Studio
+
+感谢参与 **ToneSync Studio** 的开发与代码审查！
+
+## 开发环境要求
+
+- Node.js >= 20（推荐 LTS 或最新稳定版）
+- Windows 10/11（用于完整验证 Electron 窗口、Studio One Pro 快捷键控制及 Win32 进程检测）
+- FFmpeg / FFprobe 已通过 `ffmpeg-static` 和 `ffprobe-static` 自动打包，无需手动安装
+
+## 本地运行与测试
+
+```bash
+npm install
+npm test      # 运行端到端 DSP 对齐、混响渲染、分轨回填与局域网服务测试
+npm start     # 启动 Electron 桌面端
+```
+
+## 提交规范
+
+- 涉及 `server/aligner.js` 或 `server/ffmpeg.js` 的改动必须保持 `tests/verify.mjs` 全部通过，并补充对应的回归测试。
+- 涉及 `renderer/` 的改动需保持零控制台报错与严格 CSP 合规，避免引入外部 CDN 依赖。
+- 请使用清晰的提交信息与 Issue 引用（例如 `Fixes #1`）。

@@ -1,0 +1,40 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('toneSyncApi', {
+  getBootstrap: () => ipcRenderer.invoke('tonesync:bootstrap'),
+  updateSettings: (patch) => ipcRenderer.invoke('tonesync:update-settings', patch),
+  createTake: (name) => ipcRenderer.invoke('tonesync:create-take', name),
+  selectTake: (takeId) => ipcRenderer.invoke('tonesync:select-take', takeId),
+  renameTake: (takeId, name) => ipcRenderer.invoke('tonesync:rename-take', takeId, name),
+  deleteTake: (takeId) => ipcRenderer.invoke('tonesync:delete-take', takeId),
+
+  pickFile: (kind) => ipcRenderer.invoke('tonesync:pick-file', kind),
+  pickDirectory: (title) => ipcRenderer.invoke('tonesync:pick-directory', title),
+  revealPath: (filePath) => ipcRenderer.invoke('tonesync:reveal-path', filePath),
+
+  attachVideo: (filePath, takeId) => ipcRenderer.invoke('tonesync:attach-video', filePath, takeId),
+  attachRawAudio: (filePath, takeId) => ipcRenderer.invoke('tonesync:attach-raw-audio', filePath, takeId),
+  attachProcessedAudio: (filePath, takeId, mode) =>
+    ipcRenderer.invoke('tonesync:attach-processed-audio', filePath, takeId, mode),
+  setActiveAudioSource: (takeId, mode) => ipcRenderer.invoke('tonesync:set-audio-source', takeId, mode),
+
+  runAutoAlign: (takeId) => ipcRenderer.invoke('tonesync:auto-align', takeId),
+  updateAlignment: (takeId, patch) => ipcRenderer.invoke('tonesync:update-alignment', takeId, patch),
+  getWaveforms: (takeId) => ipcRenderer.invoke('tonesync:get-waveforms', takeId),
+
+  updateFx: (takeId, fxPatch) => ipcRenderer.invoke('tonesync:update-fx', takeId, fxPatch),
+  updateTrim: (takeId, trimPatch) => ipcRenderer.invoke('tonesync:update-trim', takeId, trimPatch),
+
+  startSyncedRecording: () => ipcRenderer.invoke('tonesync:start-recording'),
+  stopSyncedRecording: () => ipcRenderer.invoke('tonesync:stop-recording'),
+  refreshStudioOne: () => ipcRenderer.invoke('tonesync:refresh-studio-one'),
+
+  exportAlignedStems: (takeId, options) => ipcRenderer.invoke('tonesync:export-stems', takeId, options),
+  exportFinalVideo: (takeId, options) => ipcRenderer.invoke('tonesync:export-video', takeId, options),
+
+  onEvent: (handler) => {
+    const wrapped = (_event, payload) => handler(payload);
+    ipcRenderer.on('tonesync:event', wrapped);
+    return () => ipcRenderer.removeListener('tonesync:event', wrapped);
+  },
+});

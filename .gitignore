@@ -1,0 +1,10 @@
+node_modules/
+data/
+exports/
+uploads/
+.swarm/
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
