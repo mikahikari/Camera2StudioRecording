@@ -1106,14 +1106,22 @@ function renderMobileCompanionHtml({
     function triggerNgDiscardRestart() {
       unlockAudioContext();
       showNgWindow(false);
-      if (activeStreamUpload && activeStreamUpload.uploadId) {
-        lastStreamUploadId = activeStreamUpload.uploadId;
+      if (activeStreamUpload) {
+        activeStreamUpload.discarded = true;
+        if (activeStreamUpload.uploadId) {
+          lastStreamUploadId = activeStreamUpload.uploadId;
+        }
       }
+      const targetUploadId = lastStreamUploadId || null;
       if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify({
           type: 'mobile_request_discard_restart',
-          uploadId: lastStreamUploadId || null,
+          uploadId: targetUploadId,
         }));
+      } else if (targetUploadId && typeof fetch === 'function') {
+        const headers = pairingToken ? { 'X-ToneSync-Token': pairingToken } : {};
+        fetch('/api/v1/uploads/' + targetUploadId, { method: 'DELETE', headers }).catch(() => {});
+        lastStreamUploadId = null;
       }
     }
 
@@ -1741,6 +1749,7 @@ function renderMobileCompanionHtml({
         };
 
         mediaRecorder.onstop = () => {
+          const wasStandalone = localStandaloneRecording;
           stopClock('webcam');
           resetWebCamRecordButton();
           const st = activeStreamUpload;
@@ -1753,34 +1762,59 @@ function renderMobileCompanionHtml({
               const headers = pairingToken ? { 'X-ToneSync-Token': pairingToken, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
               if (st.discarded) {
                 await fetch('/api/v1/uploads/' + st.uploadId, { method: 'DELETE', headers }).catch(() => {});
+                if (lastStreamUploadId === st.uploadId) lastStreamUploadId = null;
                 ui.statusEl.className = 'status-line';
                 ui.statusEl.textContent = '已作废本次 NG 录制分片';
                 return;
               }
-              // Signal endOfStream (arms 5s server auto-commit), then finalize immediately unless user clicks NG
-              await fetch('/api/v1/uploads/' + st.uploadId + '/chunk?seq=' + (st.seq++) + '&endOfStream=1', {
+              // Signal endOfStream (arms 5s server-side deferred auto-commit)
+              const eosRes = await fetch('/api/v1/uploads/' + st.uploadId + '/chunk?seq=' + (st.seq++) + '&endOfStream=1', {
                 method: 'PUT',
                 headers: pairingToken ? { 'X-ToneSync-Token': pairingToken } : {},
                 body: new Uint8Array(0),
-              }).catch(() => {});
-
-              const compRes = await fetch('/api/v1/uploads/' + st.uploadId + '/complete', {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ salvage: Boolean(st.salvage) }),
               });
-              const compData = await compRes.json();
-              if (compRes.ok && compData.ok) {
-                ui.wrapEl.classList.remove('hidden');
-                ui.barEl.style.width = '100%';
-                ui.statusEl.className = 'status-line ok';
-                ui.statusEl.textContent = st.salvage
-                  ? '已从中断中抢救封装视频并自动导入对轨！'
-                  : '流式直传已完成！电脑端已自动导入并准备对轨。';
-              } else {
-                ui.statusEl.className = 'status-line err';
-                ui.statusEl.textContent = '流式封装失败：' + ((compData && compData.error) || ('HTTP ' + compRes.status));
+              if (!eosRes.ok) {
+                throw new Error('结束分片通知失败 HTTP ' + eosRes.status);
               }
+
+              // Re-check discarded in case NG was clicked while endOfStream was in flight
+              if (st.discarded) {
+                await fetch('/api/v1/uploads/' + st.uploadId, { method: 'DELETE', headers }).catch(() => {});
+                if (lastStreamUploadId === st.uploadId) lastStreamUploadId = null;
+                ui.statusEl.className = 'status-line';
+                ui.statusEl.textContent = '已作废本次 NG 录制分片';
+                return;
+              }
+
+              // Emergency salvage or standalone offline recording commits immediately
+              if (st.salvage || wasStandalone) {
+                const compRes = await fetch('/api/v1/uploads/' + st.uploadId + '/complete', {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ salvage: Boolean(st.salvage) }),
+                });
+                const compData = await compRes.json();
+                if (compRes.ok && compData.ok) {
+                  ui.wrapEl.classList.remove('hidden');
+                  ui.barEl.style.width = '100%';
+                  ui.statusEl.className = 'status-line ok';
+                  ui.statusEl.textContent = st.salvage
+                    ? '已从中断中抢救封装视频并自动导入对轨！'
+                    : '流式直传已完成！电脑端已自动导入并准备对轨。';
+                } else {
+                  ui.statusEl.className = 'status-line err';
+                  ui.statusEl.textContent = '流式封装失败：' + ((compData && compData.error) || ('HTTP ' + compRes.status));
+                }
+                return;
+              }
+
+              // Normal synced stop: defer to server's 5s auto-commit so user has a real 5s NG Discard window
+              lastStreamUploadId = st.uploadId;
+              showNgWindow(true, st.uploadId);
+              ui.wrapEl.classList.remove('hidden');
+              ui.barEl.style.width = '100%';
+              ui.statusEl.className = 'status-line ok';
+              ui.statusEl.textContent = '流式片段已全部上传！5 秒内可点「NG 作废并立即重录」，否则自动入库对轨。';
             }).catch((err) => {
               ui.statusEl.className = 'status-line err';
               ui.statusEl.textContent = '流式收尾异常：' + (err && err.message ? err.message : String(err));

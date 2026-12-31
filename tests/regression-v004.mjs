@@ -23,7 +23,10 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const { ToneSyncCore } = require('../server/appCore');
 const {
   DAW_PROCESS_REGEX_PS,
+  DAW_PRO_NAME_REGEX_PS,
   WIN32_CSHARP_SOURCE,
+  buildWorkerScript,
+  buildTriggerHotkeyScript,
   isSupportedDawProcessName,
   getDawDisplayName,
   warmStudioOneHelper,
@@ -543,12 +546,27 @@ async function testGroup1_DawMidiAndWin32() {
   assert.equal(isSupportedDawProcessName('PlugInScanner'), false);
   assert.equal(getDawDisplayName('Fender Studio Pro 8'), 'Studio Pro');
 
-  // 1.2 C# Source gates (UIPI TokenElevation + Same-PID floating window + WinMM GCHandle pinning)
+  // 1.2 C# Source gates (D1 C# quote escaping, D2 PS regex escaping, UIPI, Same-PID, WinMM GCHandle)
   assert.ok(WIN32_CSHARP_SOURCE.includes('OpenProcessToken'), 'C# must inspect OpenProcessToken for UIPI');
   assert.ok(WIN32_CSHARP_SOURCE.includes('TokenElevation'), 'C# must check TokenElevation');
   assert.ok(WIN32_CSHARP_SOURCE.includes('IsForegroundSameProcess'), 'C# must allow same-PID floating windows');
   assert.ok(WINMM_MIDI_CSHARP_SOURCE.includes('GCHandle.Alloc'), 'WinMM C# must pin MidiInProc delegate via GCHandle');
   assert.ok(WINMM_MIDI_CSHARP_SOURCE.includes('midiOutShortMsg') && WINMM_MIDI_CSHARP_SOURCE.includes('midiInOpen'));
+
+  // D1 adversarial: C# Console.Out.WriteLine JSON quotes must be escaped inside C# string literal
+  const csEmitLine = WINMM_MIDI_CSHARP_SOURCE.split('\n').find((l) => l.includes('Console.Out.WriteLine'));
+  assert.ok(csEmitLine && csEmitLine.includes('\\"dwMsg\\"'), `D1: C# source must contain escaped \\"dwMsg\\", got: ${csEmitLine}`);
+  assert.ok(!csEmitLine.includes('{"dwMsg":'), `D1: C# source must NOT contain unescaped {"dwMsg":, got: ${csEmitLine}`);
+
+  // D2 adversarial: buildWorkerScript() & buildTriggerHotkeyScript() must contain valid \s+ PS regex (never Fenders+)
+  const expectedProRegex = '^(?:Fender\\s+)?Studio\\s+Pro(?:[\\s._-]|$)';
+  assert.equal(DAW_PRO_NAME_REGEX_PS, expectedProRegex);
+  const workerPs = buildWorkerScript();
+  const triggerPs = buildTriggerHotkeyScript('numpad_multiply').script;
+  assert.ok(workerPs.includes(expectedProRegex), 'D2: buildWorkerScript() must contain exact DAW_PRO_NAME_REGEX_PS');
+  assert.ok(!workerPs.includes('Fenders+'), 'D2: buildWorkerScript() must NOT mangle \\s+ into Fenders+');
+  assert.ok(triggerPs.includes(expectedProRegex), 'D2: buildTriggerHotkeyScript() must contain exact DAW_PRO_NAME_REGEX_PS');
+  assert.ok(!triggerPs.includes('Fenders+'), 'D2: buildTriggerHotkeyScript() must NOT mangle \\s+ into Fenders+');
 
   // 1.3 MCU protocol encode/decode
   const recOn = packNoteOn(MCU_NOTE_RECORD, 0x7f);
@@ -634,6 +652,7 @@ async function testGroup1_DawMidiAndWin32() {
     assert.equal(warm.warmed, true);
     const ports = await listMidiPorts();
     assert.equal(ports.platformSupported, true);
+    assert.equal(ports.error, undefined, `D1: WinMM C# compilation/listPorts must succeed cleanly, got error: ${ports.error}`);
   }
   console.log('  [Group 1] PASSED');
 }
@@ -745,6 +764,33 @@ async function testGroup2_FsmAndWsResilience() {
     assert.equal(idleStop.alreadyIdle, true);
 
     lastWs.close();
+
+    // 2.4 D5 adversarial: cancel during async preroll MUST invoke stopRecording() strictly ONCE!
+    const prerollTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-v004-d5-'));
+    let stopCalls = 0;
+    const coreD5 = new ToneSyncCore({ baseDir: prerollTmp, httpPort: 0, httpsPort: 0 });
+    await coreD5.init();
+    try {
+      coreD5.dawController.startRecording = async () => {
+        await sleep(80);
+        return { ok: true, transport: 'mock' };
+      };
+      coreD5.dawController.stopRecording = async () => {
+        stopCalls += 1;
+        return { ok: true, transport: 'mock' };
+      };
+      const startP = coreD5.startSession({ origin: 'desktop', countdownSec: 0, waitForCountdown: true });
+      await sleep(20);
+      assert.equal(coreD5.recordingState.phase, 'preroll', 'Must be in preroll while startRecording is awaiting');
+      const cancelStopRes = await coreD5.stopSession({ origin: 'desktop' });
+      assert.equal(cancelStopRes.cancelledPreroll, true, 'D5: stopSession during preroll must report cancelledPreroll=true');
+      const startAfterCancel = await startP;
+      assert.equal(startAfterCancel.cancelled, true, 'D5: startSession cancelled during preroll must resolve cancelled=true');
+      assert.equal(stopCalls, 1, `D5: stopRecording() must be invoked strictly ONCE on preroll cancel, got ${stopCalls}`);
+    } finally {
+      await coreD5.shutdown();
+      fs.rmSync(prerollTmp, { recursive: true, force: true });
+    }
   } finally {
     await core.shutdown();
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1187,6 +1233,49 @@ async function testGroup6_SecurityAndShortcutsApi() {
     });
     assert.equal(upOnRec.status, 403);
 
+    // 6.3b D3 adversarial: device tokens MUST be rejected with 403 on GET / and GET /mobile (zero pairingToken/cookie leak!)
+    for (const targetPath of ['/', '/mobile']) {
+      for (const devTok of [upTok.token, recTok.token]) {
+        const res = await httpReq({
+          port,
+          reqPath: `${targetPath}?token=${encodeURIComponent(devTok)}`,
+        });
+        assert.equal(res.status, 403, `D3: device token on GET ${targetPath} must return 403, got ${res.status}`);
+        assert.ok(!res.text.includes(pairingTok), `D3: GET ${targetPath} 403 body must never leak pairingToken`);
+        assert.equal(res.headers['set-cookie'], undefined, `D3: GET ${targetPath} 403 must never set pairing cookie`);
+      }
+    }
+
+    // D3 adversarial: upload:write-only token MUST be rejected with 403 on WS /ws upgrade,
+    // while record:control token and main pairingToken upgrade cleanly (101)!
+    const wsOrigin = `http://127.0.0.1:${port}`;
+    const upWsStatus = await new Promise((resolve) => {
+      const w = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(upTok.token)}`, {
+        headers: { Origin: wsOrigin },
+      });
+      w.once('unexpected-response', (_req, res) => resolve(res.statusCode));
+      w.once('open', () => { w.close(); resolve(101); });
+    });
+    assert.equal(upWsStatus, 403, `D3: upload:write-only token on WS /ws must return 403, got ${upWsStatus}`);
+
+    const recWsStatus = await new Promise((resolve) => {
+      const w = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(recTok.token)}`, {
+        headers: { Origin: wsOrigin },
+      });
+      w.once('unexpected-response', (_req, res) => resolve(res.statusCode));
+      w.once('open', () => { w.close(); resolve(101); });
+    });
+    assert.equal(recWsStatus, 101, `D3: record:control token on WS /ws must succeed (101), got ${recWsStatus}`);
+
+    const pairWsStatus = await new Promise((resolve) => {
+      const w = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(pairingTok)}`, {
+        headers: { Origin: wsOrigin },
+      });
+      w.once('unexpected-response', (_req, res) => resolve(res.statusCode));
+      w.once('open', () => { w.close(); resolve(101); });
+    });
+    assert.equal(pairWsStatus, 101, `D3: pairingToken on WS /ws must succeed (101), got ${pairWsStatus}`);
+
     // GET /api/v1/status & non-blocking start + Idempotency-Key + stop + toggle
     const st1 = await httpReq({ port, reqPath: '/api/v1/status', headers: { Authorization: `Bearer ${recTok.token}` } });
     assert.equal(st1.status, 200);
@@ -1494,6 +1583,34 @@ async function testGroup9_HandsFreeTallyAndSafeNg() {
     await sb.evalInPage('initWebCam()');
     assert.equal(sb.stats.streamSourceCreated, 2);
     assert.equal(sb.stats.streamSourceDisconnected, 1, 'Previous MediaStreamAudioSourceNode must be disconnected before rebuild');
+
+    // D4 adversarial: Normal synced WebCam stop MUST send PUT ...&endOfStream=1 WITHOUT calling POST /complete immediately
+    sb.stats.fetchCalls.length = 0;
+    ws.sent.length = 0;
+    assert.equal(sb.evalInPage('startWebCamRecording({ standalone: false })'), true);
+    sb.recorderInstances[sb.recorderInstances.length - 1].pushChunk(2048);
+    await ws.receiveJson({ type: 'sync_stop', discard: false });
+    await sleep(40);
+    const syncedEos = sb.stats.fetchCalls.find((f) => f.method === 'PUT' && f.url.includes('endOfStream=1'));
+    const syncedComplete = sb.stats.fetchCalls.find((f) => f.method === 'POST' && f.url.endsWith('/complete'));
+    assert.ok(syncedEos, 'D4: normal synced stop must send PUT ...&endOfStream=1');
+    assert.equal(syncedComplete, undefined, 'D4: normal synced stop must NOT immediately call POST /complete (defer to 5s NG window)');
+    assert.equal(sb.elements.get('webCamNgRow').classList.contains('hidden'), false, 'D4: 5s NG button must be visible');
+
+    // Clicking NG within 5s sends mobile_request_discard_restart with the staged uploadId!
+    sb.elements.get('btnWebCamNgRestart').onclick();
+    const ngMsg = ws.sent.find((m) => m.type === 'mobile_request_discard_restart');
+    assert.ok(ngMsg && ngMsg.uploadId === 'a'.repeat(32), `D4: NG click must send staged uploadId, got ${JSON.stringify(ngMsg)}`);
+
+    // D4 adversarial: Standalone offline WebCam recording MUST STILL call POST /complete immediately!
+    sb.stats.fetchCalls.length = 0;
+    assert.equal(sb.evalInPage('startWebCamRecording({ standalone: true })'), true);
+    const standRec = sb.recorderInstances[sb.recorderInstances.length - 1];
+    standRec.pushChunk(2048);
+    standRec.stop();
+    await sleep(40);
+    const standComplete = sb.stats.fetchCalls.find((f) => f.method === 'POST' && f.url.endsWith('/complete'));
+    assert.ok(standComplete && JSON.parse(standComplete.body).salvage === false, 'D4: standalone stop must immediately call POST /complete');
   } finally {
     sb.cleanup();
   }

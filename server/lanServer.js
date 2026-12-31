@@ -718,15 +718,26 @@ class LanCompanionServer extends EventEmitter {
 
       const p = urlObj.pathname;
 
-      // 1. Mobile Companion HTML page
+      // 1. Mobile Companion HTML page (strictly pairing token only; device tokens MUST NOT receive pairingToken/cookie)
       if (req.method === 'GET' && (p === '/' || p === '/mobile')) {
-        if (!this._isAuthorized(req, urlObj)) {
+        const auth = this._authorizeRequest(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!auth.ok) {
           if (!res.headersSent) {
             res.writeHead(401, {
               'Content-Type': 'text/plain; charset=utf-8',
               ...BASE_SECURITY_HEADERS,
             });
             res.end('Unauthorized: 请通过 Camera2StudioRecording 桌面端二维码完成配对后再访问');
+          }
+          return;
+        }
+        if (auth.kind !== 'pairing') {
+          if (!res.headersSent) {
+            res.writeHead(403, {
+              'Content-Type': 'text/plain; charset=utf-8',
+              ...BASE_SECURITY_HEADERS,
+            });
+            res.end('Forbidden: 设备 API Token 不可访问交互配对页，请使用桌面端二维码配对');
           }
           return;
         }
@@ -1313,8 +1324,13 @@ class LanCompanionServer extends EventEmitter {
           return;
         }
 
-        if (!this._isAuthorized(request, urlObj)) {
-          rejectUpgrade(socket, '401 Unauthorized');
+        const auth = this._authorizeRequest(request, urlObj, {
+          allowCookie: true,
+          allowQuery: true,
+          requiredScope: 'record:control',
+        });
+        if (!auth.ok) {
+          rejectUpgrade(socket, auth.statusCode === 403 ? '403 Forbidden' : '401 Unauthorized');
           return;
         }
 

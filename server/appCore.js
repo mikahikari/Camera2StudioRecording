@@ -1936,6 +1936,7 @@ class ToneSyncCore extends EventEmitter {
     }
 
     const wasInCountdown = this.recordingState.phase === 'countdown';
+    const wasInPreroll = this.recordingState.phase === 'preroll';
     const hadDawTriggered = Boolean(this.recordingState.dawTriggered);
     const prevSessionId = this.recordingState.sessionId;
     const prevTakeId = this.recordingState.takeId;
@@ -1947,8 +1948,9 @@ class ToneSyncCore extends EventEmitter {
     this.watcher.setRecordingActive(false);
 
     const stoppedAtMs = Date.now();
+    const cancelledPreStart = wasInCountdown || (wasInPreroll && !hadDawTriggered);
     const expectedDurationSec =
-      !wasInCountdown && prevStartedAt && stoppedAtMs > prevStartedAt
+      !cancelledPreStart && prevStartedAt && stoppedAtMs > prevStartedAt
         ? Number(((stoppedAtMs - prevStartedAt) / 1000).toFixed(3))
         : null;
 
@@ -1966,9 +1968,9 @@ class ToneSyncCore extends EventEmitter {
     if (prevSessionId) {
       this.store.updateSession(prevSessionId, (s) => ({
         ...s,
-        status: discard || wasInCountdown ? 'discarded' : 'completed',
+        status: discard || cancelledPreStart ? 'discarded' : 'completed',
         stoppedAtMs,
-        dawStoppedAtMs: wasInCountdown ? null : stoppedAtMs,
+        dawStoppedAtMs: cancelledPreStart ? null : stoppedAtMs,
         expectedDurationSec,
       }));
     }
@@ -1977,19 +1979,25 @@ class ToneSyncCore extends EventEmitter {
       type: 'sync_stop',
       sessionId: prevSessionId,
       origin,
-      discard: Boolean(discard || wasInCountdown),
+      discard: Boolean(discard || cancelledPreStart),
       serverTimeMs: stoppedAtMs,
     });
     this.lan.broadcast(this._buildStateSyncPayload());
 
-    if (wasInCountdown && !hadDawTriggered) {
+    if ((wasInCountdown || wasInPreroll) && !hadDawTriggered) {
       const result = {
         ok: true,
         isRecording: false,
-        cancelledCountdown: true,
+        ...(wasInCountdown ? { cancelledCountdown: true } : { cancelledPreroll: true }),
         sessionId: prevSessionId,
         takeId: prevTakeId,
-        studioOne: { ok: true, skipped: true, message: '已在倒计时阶段取消联动录音' },
+        studioOne: {
+          ok: true,
+          skipped: true,
+          message: wasInCountdown
+            ? '已在倒计时阶段取消联动录音'
+            : '已在预滚启动阶段取消联动录音（待异步起录完成后单次安全回滚停止）',
+        },
       };
       this._emitRecordingState({ origin, studioOne: result.studioOne });
       return result;

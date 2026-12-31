@@ -9,6 +9,7 @@ const EXCLUDED_SCAN_DIRS = new Set(['cache', 'history', 'autosave', '.git', 'nod
 const EXCLUDED_FILE_SUFFIXES = ['.peak', '.tmp', '.part', '.crdownload'];
 const PS_LINE_PREFIX = '__TONESYNC_PS__:';
 const DAW_PROCESS_REGEX_PS = '(?:^Studio (?:Pro|One)|^(?:Fender\\s+)?Studio\\s+(?:Pro|One))(?:[\\s._-]|$)';
+const DAW_PRO_NAME_REGEX_PS = '^(?:Fender\\s+)?Studio\\s+Pro(?:[\\s._-]|$)';
 const DAW_PROCESS_PATTERN = /^(?:Fender\s+)?Studio\s+(?:Pro|One)(?:[\s._-]|$)/i;
 
 function isSupportedDawProcessName(processName) {
@@ -390,7 +391,7 @@ while ($true) {
     if ($op -eq 'detect') {
       $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '${DAW_PROCESS_REGEX_PS}' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Sort-Object { [string]::IsNullOrEmpty($_.MainWindowTitle) } | Select-Object -First 1
       if ($proc) {
-        $dawName = if ($proc.ProcessName -match '^(?:Fender\s+)?Studio\s+Pro(?:[\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
+        $dawName = if ($proc.ProcessName -match '${DAW_PRO_NAME_REGEX_PS}') { 'Studio Pro' } else { 'Studio One' }
         Emit-ToneSyncResponse ([PSCustomObject]@{
           id = $reqId
           ok = $true
@@ -477,7 +478,7 @@ while ($true) {
         $pidVal = $proc.Id
         $winTitle = $proc.MainWindowTitle
         $procName = $proc.ProcessName
-        $dawName = if ($proc.ProcessName -match '^(?:Fender\s+)?Studio\s+Pro(?:[\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
+        $dawName = if ($proc.ProcessName -match '${DAW_PRO_NAME_REGEX_PS}') { 'Studio Pro' } else { 'Studio One' }
       }
       $res = [ToneSyncWin32]::FocusAndSendHotkey($hwnd, [UInt16]$req.vk, [bool]$req.ctrl)
       if ($res.ElevatedMismatch) {
@@ -605,6 +606,7 @@ class StudioOnePsWorker {
         this.pending.delete(msg.id);
         this._updateRefState();
         if (msg.ok) {
+          if (entry.sentWin32) this._win32Sent = true;
           entry.resolve(msg.data);
         } else {
           entry.reject(new Error(msg.error || 'PowerShell worker error'));
@@ -657,14 +659,14 @@ class StudioOnePsWorker {
         reject(new Error('Studio One PowerShell 调用超时'));
       }, timeoutMs);
       if (timer.unref) timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
+      const needsWin32 = payload.op === 'warm' || payload.op === 'trigger' || payload.op === 'probe_win32';
+      const sentWin32 = needsWin32 && !this._win32Sent;
+      this.pending.set(id, { resolve, reject, timer, sentWin32 });
       this._updateRefState();
       try {
-        const needsWin32 = payload.op === 'warm' || payload.op === 'trigger' || payload.op === 'probe_win32';
-        const wire = needsWin32 && !this._win32Sent
+        const wire = sentWin32
           ? { ...payload, id, csharpB64: WIN32_CSHARP_B64 }
           : { ...payload, id };
-        if (needsWin32) this._win32Sent = true;
         const line = JSON.stringify(wire) + '\n';
         this.child.stdin.write(line, 'utf8');
       } catch (err) {
@@ -748,7 +750,7 @@ function buildTriggerHotkeyScript(hotkeyId) {
       [PSCustomObject]@{ ok = $false; reason = 'not_running'; message = '未检测到正在运行的 Studio Pro / Studio One 窗口' } | ConvertTo-Json -Compress
       exit 0
     }
-    $dawName = if ($proc.ProcessName -match '^(?:Fender\\s+)?Studio\\s+Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
+    $dawName = if ($proc.ProcessName -match '${DAW_PRO_NAME_REGEX_PS}') { 'Studio Pro' } else { 'Studio One' }
     $res = [ToneSyncWin32]::FocusAndSendHotkey($proc.MainWindowHandle, [UInt16]${spec.vk}, $${spec.ctrl ? 'true' : 'false'})
     if ($res.ElevatedMismatch) {
       [PSCustomObject]@{ ok = $false; reason = 'uipi_elevation_mismatch'; pid = $proc.Id; processName = $proc.ProcessName; dawName = $dawName; windowTitle = $proc.MainWindowTitle; sentInputs = 0; message = ($dawName + ' 正以管理员权限运行，受 UIPI 隔离限制') } | ConvertTo-Json -Compress
@@ -1525,7 +1527,9 @@ module.exports = {
   HOTKEY_MAP,
   DAW_PROCESS_PATTERN,
   DAW_PROCESS_REGEX_PS,
+  DAW_PRO_NAME_REGEX_PS,
   WIN32_CSHARP_SOURCE,
+  buildWorkerScript,
   isSupportedDawProcessName,
   getDawDisplayName,
   isValidHotkeyId,

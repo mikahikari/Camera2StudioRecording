@@ -160,7 +160,7 @@ public class ToneSyncWinMmMidi {
     if (wMsg == MIM_DATA) {
       uint raw = (uint)dwParam1.ToInt64();
       lock (_outLock) {
-        Console.Out.WriteLine("${MIDI_EVENT_PREFIX}{\"dwMsg\":" + raw + "}");
+        Console.Out.WriteLine("${MIDI_EVENT_PREFIX}{\\"dwMsg\\":" + raw + "}");
         Console.Out.Flush();
       }
     }
@@ -325,8 +325,12 @@ class WinMmMidiDriver extends EventEmitter {
           clearTimeout(entry.timer);
           this.pending.delete(msg.id);
           this._updateRefState();
-          if (msg.ok) entry.resolve(msg.data);
-          else entry.reject(new Error(msg.error || 'WinMM MIDI worker error'));
+          if (msg.ok) {
+            if (entry.sentCsharp) this._csharpSent = true;
+            entry.resolve(msg.data);
+          } else {
+            entry.reject(new Error(msg.error || 'WinMM MIDI worker error'));
+          }
         }
       }
     });
@@ -371,11 +375,11 @@ class WinMmMidiDriver extends EventEmitter {
         reject(new Error('WinMM MIDI 调用超时'));
       }, timeoutMs);
       if (timer.unref) timer.unref();
-      this.pending.set(id, { resolve, reject, timer });
+      const sentCsharp = !this._csharpSent;
+      this.pending.set(id, { resolve, reject, timer, sentCsharp });
       this._updateRefState();
       try {
-        const wire = !this._csharpSent ? { ...payload, id, csharpB64: WINMM_CSHARP_B64 } : { ...payload, id };
-        this._csharpSent = true;
+        const wire = sentCsharp ? { ...payload, id, csharpB64: WINMM_CSHARP_B64 } : { ...payload, id };
         this.child.stdin.write(JSON.stringify(wire) + '\n', 'utf8');
       } catch (err) {
         clearTimeout(timer);
