@@ -297,6 +297,10 @@ class WinMmMidiDriver extends EventEmitter {
       process.once('exit', this._onExit);
     }
 
+    if (child.stdin) child.stdin.on('error', () => {});
+    if (child.stdout) child.stdout.on('error', () => {});
+    if (child.stderr) child.stderr.on('error', () => {});
+
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       this.buffer += chunk;
