@@ -383,9 +383,49 @@ async function startStandaloneServer({
           result = await core.startSyncedRecording('desktop');
         } else if (p === '/api/stop-recording') {
           result = await core.stopSyncedRecording('desktop');
+        } else if (p === '/api/toggle-recording') {
+          result = await core.toggleSyncedRecording('desktop');
+        } else if (p === '/api/discard-restart-recording') {
+          assertOptionalString(body.uploadId, 'uploadId');
+          result = await core.discardAndRestartRecording({ origin: 'desktop', uploadId: body.uploadId || null });
         } else if (p === '/api/refresh-studio-one') {
           core.studioOneStatus = await detectStudioOne();
           result = await core.getFullSnapshot();
+        } else if (p === '/api/list-midi-ports') {
+          result = await core.listMidiPorts();
+        } else if (p === '/api/list-device-tokens') {
+          result = { tokens: core.listDeviceTokens() };
+        } else if (p === '/api/create-device-token') {
+          const created = core.createDeviceToken(body);
+          result = { ...created, snapshot: await core.getFullSnapshot() };
+        } else if (p === '/api/revoke-device-token') {
+          assertRequiredString(body.tokenId, 'tokenId');
+          core.revokeDeviceToken(body.tokenId);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/rotate-lan-token') {
+          core.rotateLanPairingToken();
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/reset-local-ca') {
+          const r = await core.resetLocalCa();
+          result = { ...r, snapshot: await core.getFullSnapshot() };
+        } else if (p === '/api/generate-proxy') {
+          assertOptionalString(body.takeId, 'takeId');
+          await core.generateTakeProxy(body.takeId);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/select-candidate-audio') {
+          assertRequiredString(body.takeId, 'takeId');
+          const safePath = validateMediaFilePath(body.candidatePath, 'audio');
+          await core.selectCandidateRawAudio(body.takeId, safePath);
+          result = await core.getFullSnapshot();
+        } else if (p === '/api/import-media-batch') {
+          if (!Array.isArray(body.filePaths) || body.filePaths.length === 0) {
+            throw createHttpError(400, 'filePaths 必须是非空数组');
+          }
+          const r = await core.importMediaBatch(body.filePaths);
+          result = { ...r, snapshot: await core.getFullSnapshot() };
+        } else if (p === '/api/probe-external-camera') {
+          const r = await core.probeExternalCamera();
+          result = { result: r, snapshot: await core.getFullSnapshot() };
         } else if (p === '/api/export-stems') {
           assertRequiredString(body.takeId, 'takeId');
           const cleanOptions = sanitizeExportStemsOptions(body.options);

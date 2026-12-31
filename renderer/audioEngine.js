@@ -57,6 +57,7 @@ export class SyncAudioEngine {
     this.meterBufR = new Float32Array(256);
 
     this.offsetMs = 0;
+    this.driftPpm = 0;
     this.monitorMode = 'guitar'; // 'guitar' | 'camera' | 'both'
     this.fx = { enabled: false };
     this.irCache = new Map();
@@ -91,9 +92,16 @@ export class SyncAudioEngine {
     this.mediaToken = token;
   }
 
+  _getDriftFactor() {
+    const ppm = Number(this.driftPpm);
+    if (!Number.isFinite(ppm) || Math.abs(ppm) < 0.01) return 1;
+    return 1 - Math.max(-500, Math.min(500, ppm)) * 1e-6;
+  }
+
   _getPlaybackRate() {
     const rate = Number(this.videoEl?.playbackRate);
-    return Number.isFinite(rate) && rate > 0 ? rate : 1;
+    const baseRate = Number.isFinite(rate) && rate > 0 ? rate : 1;
+    return baseRate * this._getDriftFactor();
   }
 
   _bindVideoEvents() {
@@ -659,6 +667,19 @@ export class SyncAudioEngine {
     }
   }
 
+  setDriftPpm(ppm) {
+    const val = parseFinite(ppm, 0);
+    const clamped = Math.abs(val) < 0.01 ? 0 : Math.max(-500, Math.min(500, val));
+    if (this.driftPpm === clamped) return;
+    this.driftPpm = clamped;
+    if (this.sourceNode && this.sourceNode.playbackRate) {
+      this.sourceNode.playbackRate.value = this._getPlaybackRate();
+    }
+    if (this.isPlaying && !this._videoBuffering) {
+      this.resyncNow();
+    }
+  }
+
   stopSource() {
     if (this.sourceNode) {
       const old = this.sourceNode;
@@ -671,11 +692,15 @@ export class SyncAudioEngine {
     }
   }
 
+  _expectedAudioTimeForVideo(videoTimeSec) {
+    return (videoTimeSec - this.offsetMs / 1000) * this._getDriftFactor();
+  }
+
   startSourceAtVideoTime(videoTimeSec) {
     this.stopSource();
     if (!this.audioBuffer || !this.ctx || this._disposed) return;
     const rate = this._getPlaybackRate();
-    const audioTime = videoTimeSec - this.offsetMs / 1000;
+    const audioTime = this._expectedAudioTimeForVideo(videoTimeSec);
     if (audioTime >= this.audioBuffer.duration) return;
 
     const src = this.ctx.createBufferSource();
@@ -763,7 +788,7 @@ export class SyncAudioEngine {
     }
 
     const rate = this._getPlaybackRate();
-    const expectedAudioTime = this.videoEl.currentTime - this.offsetMs / 1000;
+    const expectedAudioTime = this._expectedAudioTimeForVideo(this.videoEl.currentTime);
 
     // Positive-offset pre-wait region: prevent early runaway when <video> stalls or drifts
     if (expectedAudioTime < 0) {

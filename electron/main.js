@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, globalShortcut } = require('electron');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -60,11 +60,82 @@ function seedTrustedPathsFromCore() {
   recordTrustedDir(settings.exportDir);
   recordTrustedDir(settings.roundTripWatchDir);
   recordTrustedDir(settings.studioOneSongDir);
+  recordTrustedDir(settings.videoImportWatchDir);
   for (const take of state?.takes || []) {
     if (take?.fx?.customIrPath) {
       recordTrustedIrFile(take.fx.customIrPath);
     }
   }
+}
+
+let globalShortcutStatus = { enabled: false, registered: [], conflicts: [] };
+
+function registerGlobalShortcuts() {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {}
+  const enabled = Boolean(core?.store?.getState?.()?.settings?.globalShortcutsEnabled !== false);
+  const registered = [];
+  const conflicts = [];
+  if (!enabled) {
+    globalShortcutStatus = { enabled: false, registered, conflicts };
+    return globalShortcutStatus;
+  }
+
+  const bindings = [
+    {
+      accel: 'CommandOrControl+Alt+R',
+      label: '启停联动录音',
+      handler: () => {
+        if (!core) return;
+        core.toggleSyncedRecording('global_shortcut').catch((err) => {
+          sendToRenderer({ type: 'error', message: `全局快捷键启停失败: ${err.message}` });
+        });
+      },
+    },
+    {
+      accel: 'CommandOrControl+Alt+Shift+R',
+      label: 'NG 作废重录',
+      handler: () => {
+        if (!core) return;
+        core.discardAndRestartRecording({ origin: 'global_shortcut' }).catch((err) => {
+          sendToRenderer({ type: 'error', message: `全局快捷键 NG 重录失败: ${err.message}` });
+        });
+      },
+    },
+    {
+      accel: 'CommandOrControl+Alt+N',
+      label: '新建 Take',
+      handler: () => {
+        if (!core) return;
+        try {
+          core.createTake();
+          sendToRenderer({ type: 'info', message: '已通过全局快捷键新建 Take' });
+          sendToRenderer({ type: 'take-created-external' });
+        } catch (err) {
+          sendToRenderer({ type: 'error', message: `全局快捷键新建 Take 失败: ${err.message}` });
+        }
+      },
+    },
+  ];
+
+  for (const b of bindings) {
+    try {
+      const ok = globalShortcut.register(b.accel, b.handler);
+      if (ok) registered.push(b.accel);
+      else conflicts.push(`${b.accel} (${b.label})`);
+    } catch {
+      conflicts.push(`${b.accel} (${b.label})`);
+    }
+  }
+  globalShortcutStatus = { enabled: true, registered, conflicts };
+  if (conflicts.length > 0) {
+    sendToRenderer({
+      type: 'info',
+      message: `部分全局快捷键被系统或其他软件占用：${conflicts.join('、')}`,
+    });
+  }
+  return globalShortcutStatus;
 }
 
 function assertTrustedSender(event) {
@@ -116,12 +187,12 @@ function assertStringOrNull(val, name) {
 function registerIpc() {
   handleTrustedIpc('tonesync:bootstrap', async () => {
     const snap = await core.getFullSnapshot();
-    return { ...snap, mediaBaseUrl, mediaToken };
+    return { ...snap, globalShortcuts: globalShortcutStatus, mediaBaseUrl, mediaToken };
   });
 
   handleTrustedIpc('tonesync:update-settings', async (_ev, patch) => {
     const cleanPatch = sanitizeSettingsPatch(patch);
-    for (const dirKey of ['studioOneSongDir', 'roundTripWatchDir', 'exportDir']) {
+    for (const dirKey of ['studioOneSongDir', 'roundTripWatchDir', 'videoImportWatchDir', 'exportDir']) {
       if (Object.prototype.hasOwnProperty.call(cleanPatch, dirKey)) {
         const nextDir = cleanPatch[dirKey];
         if (nextDir && !trustedDirs.has(normalizePathForCompare(nextDir))) {
@@ -131,7 +202,10 @@ function registerIpc() {
     }
     const snap = await core.updateSettings(cleanPatch);
     seedTrustedPathsFromCore();
-    return { ...snap, mediaBaseUrl, mediaToken };
+    if (Object.prototype.hasOwnProperty.call(cleanPatch, 'globalShortcutsEnabled')) {
+      registerGlobalShortcuts();
+    }
+    return { ...snap, globalShortcuts: globalShortcutStatus, mediaBaseUrl, mediaToken };
   });
 
   handleTrustedIpc('tonesync:create-take', async (_ev, name) => {
@@ -317,6 +391,77 @@ function registerIpc() {
     const snap = await core.getFullSnapshot();
     return { exportRecord: res.exportRecord, snapshot: { ...snap, mediaBaseUrl, mediaToken } };
   });
+
+  handleTrustedIpc('tonesync:toggle-recording', async () => {
+    return core.toggleSyncedRecording('desktop');
+  });
+
+  handleTrustedIpc('tonesync:discard-restart-recording', async (_ev, uploadId) => {
+    assertStringOrNull(uploadId, 'uploadId');
+    return core.discardAndRestartRecording({ origin: 'desktop', uploadId: uploadId || null });
+  });
+
+  handleTrustedIpc('tonesync:list-midi-ports', async () => {
+    return core.listMidiPorts();
+  });
+
+  handleTrustedIpc('tonesync:list-device-tokens', async () => {
+    return core.listDeviceTokens();
+  });
+
+  handleTrustedIpc('tonesync:create-device-token', async (_ev, opts) => {
+    if (opts !== undefined && opts !== null && !isPlainObject(opts)) {
+      throw new Error('创建设备 Token 参数必须是对象');
+    }
+    const created = core.createDeviceToken(opts || {});
+    const snap = await core.getFullSnapshot();
+    return { ...created, snapshot: { ...snap, mediaBaseUrl, mediaToken } };
+  });
+
+  handleTrustedIpc('tonesync:revoke-device-token', async (_ev, tokenId) => {
+    if (typeof tokenId !== 'string' || !tokenId.trim()) throw new Error('无效的 tokenId');
+    core.revokeDeviceToken(tokenId);
+    return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
+  });
+
+  handleTrustedIpc('tonesync:rotate-lan-token', async () => {
+    core.rotateLanPairingToken();
+    return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
+  });
+
+  handleTrustedIpc('tonesync:reset-local-ca', async () => {
+    const res = await core.resetLocalCa();
+    const snap = await core.getFullSnapshot();
+    return { ...res, snapshot: { ...snap, mediaBaseUrl, mediaToken } };
+  });
+
+  handleTrustedIpc('tonesync:generate-proxy', async (_ev, takeId) => {
+    assertStringOrNull(takeId, 'takeId');
+    await core.generateTakeProxy(takeId);
+    return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
+  });
+
+  handleTrustedIpc('tonesync:select-candidate-audio', async (_ev, takeId, candidatePath) => {
+    if (typeof takeId !== 'string' || !takeId.trim()) throw new Error('无效的 takeId');
+    const safePath = validateMediaFilePath(candidatePath, 'audio');
+    await core.selectCandidateRawAudio(takeId, safePath);
+    return { ...(await core.getFullSnapshot()), mediaBaseUrl, mediaToken };
+  });
+
+  handleTrustedIpc('tonesync:import-media-batch', async (_ev, filePaths) => {
+    if (!Array.isArray(filePaths) || filePaths.length === 0) {
+      throw new Error('filePaths 必须是非空数组');
+    }
+    const res = await core.importMediaBatch(filePaths);
+    const snap = await core.getFullSnapshot();
+    return { ...res, snapshot: { ...snap, mediaBaseUrl, mediaToken } };
+  });
+
+  handleTrustedIpc('tonesync:probe-external-camera', async () => {
+    const res = await core.probeExternalCamera();
+    const snap = await core.getFullSnapshot();
+    return { result: res, snapshot: { ...snap, mediaBaseUrl, mediaToken } };
+  });
 }
 
 async function createWindow() {
@@ -384,6 +529,7 @@ if (!gotLock) {
     core.on('event', (ev) => sendToRenderer(ev));
     registerIpc();
     await createWindow();
+    registerGlobalShortcuts();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -392,6 +538,7 @@ if (!gotLock) {
 }
 
 app.on('before-quit', async () => {
+  try { globalShortcut.unregisterAll(); } catch {}
   if (core) await core.shutdown();
   if (mediaServer) {
     try {

@@ -30,20 +30,27 @@ jobs:
           node --check renderer/waveformCanvas.js
           node --check server/aligner.js
           node --check server/appCore.js
+          node --check server/dawMidi.js
+          node --check server/deviceTokens.js
+          node --check server/externalCamera.js
           node --check server/ffmpeg.js
           node --check server/lanServer.js
+          node --check server/localPki.js
+          node --check server/mdnsService.js
           node --check server/mobilePage.js
           node --check server/projectStore.js
           node --check server/reverbIr.js
           node --check server/security.js
           node --check server/standalone.js
           node --check server/studioOne.js
+          node --check server/uploadEngine.js
           node --check tests/verify.mjs
           node --check tests/regression-solver-1.mjs
           node --check tests/regression-solver-2.mjs
           node --check tests/regression-solver-3.mjs
           node --check tests/regression-solver-4.mjs
           node --check tests/regression-solver-5.mjs
+          node --check tests/regression-v004.mjs
 
       - name: Run end-to-end verification suite
         run: npm test
@@ -62,3 +69,6 @@ jobs:
 
       - name: Run frontend and preload regression tests (Issues #1, #2, #4)
         run: node tests/regression-solver-5.mjs
+
+      - name: Run v0.0.4 comprehensive regression tests (Issues #16–#27)
+        run: node tests/regression-v004.mjs

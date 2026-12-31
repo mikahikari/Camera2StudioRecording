@@ -1,6 +1,6 @@
 {
   "name": "camera2studiorecording",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "author": "mikahikari",
   "description": "Windows 桌面电吉他音画同录与毫秒级自动对轨工作站（适配 Studio Pro 8 / Studio One Pro + iPhone）",
   "engines": {
@@ -14,7 +14,7 @@
     "build:exe": "npm run icon && electron-builder --win portable nsis --publish never",
     "build:portable": "npm run icon && electron-builder --win portable --publish never",
     "test": "node tests/verify.mjs",
-    "test:all": "node tests/verify.mjs && node tests/regression-solver-1.mjs && node tests/regression-solver-2.mjs && node tests/regression-solver-3.mjs && node tests/regression-solver-4.mjs && node tests/regression-solver-5.mjs",
+    "test:all": "node tests/verify.mjs && node tests/regression-solver-1.mjs && node tests/regression-solver-2.mjs && node tests/regression-solver-3.mjs && node tests/regression-solver-4.mjs && node tests/regression-solver-5.mjs && node tests/regression-v004.mjs",
     "server:only": "node server/standalone.js"
   },
   "build": {

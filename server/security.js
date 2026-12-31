@@ -28,14 +28,35 @@ const ALLOWED_SETTINGS_KEYS = Object.freeze(
   new Set([
     'studioOneSongDir',
     'roundTripWatchDir',
+    'videoImportWatchDir',
     'exportDir',
     'recordHotkey',
     'stopHotkey',
     'countdownSec',
     'syncBeepEnabled',
+    'desktopChirpPrimary',
     'preferredLanIp',
+    'dawControlMode',
+    'dawMidiOutPort',
+    'dawMidiInPort',
+    'autoCreateTakeOnRecord',
+    'autoGenerateSdrProxy',
+    'hdrExportPolicy',
+    'cfrNormalizeExport',
+    'useHardwareEncoder',
+    'externalCameraType',
+    'externalCameraHost',
+    'externalCameraStartUrl',
+    'externalCameraStopUrl',
+    'externalCameraToken',
+    'mdnsEnabled',
+    'globalShortcutsEnabled',
   ])
 );
+
+const ALLOWED_DAW_CONTROL_MODES = Object.freeze(new Set(['auto', 'mcu_midi', 'win32_hotkey']));
+const ALLOWED_HDR_POLICIES = Object.freeze(new Set(['auto', 'preserve_hdr', 'tonemap_sdr']));
+const ALLOWED_EXTERNAL_CAMERA_TYPES = Object.freeze(new Set(['none', 'blackmagic_rest', 'webhook']));
 
 const ALLOWED_EXPORT_VIDEO_MODES = Object.freeze(new Set(['copy', 'trim_encode']));
 const ALLOWED_EXPORT_AUDIO_CODECS = Object.freeze(new Set(['aac', 'flac', 'pcm']));
@@ -43,9 +64,10 @@ const ALLOWED_AUDIO_SOURCE_MODES = Object.freeze(
   new Set(['raw', 'processed_pre_aligned', 'processed_apply_offset'])
 );
 const ALLOWED_ALIGNMENT_KEYS = Object.freeze(
-  new Set(['offsetMs', 'manualNudgeMs', 'postAlignNudgeMs', 'locked'])
+  new Set(['offsetMs', 'manualNudgeMs', 'postAlignNudgeMs', 'locked', 'driftPpm', 'driftCompEnabled'])
 );
 const MAX_ALIGNMENT_MS = 600000;
+const MAX_DRIFT_PPM = 500;
 
 function createSecurityError(message, statusCode = 400) {
   const err = new Error(message);
@@ -189,7 +211,7 @@ function sanitizeSettingsPatch(patch) {
     const val = patch[key];
     if (val === undefined) continue;
 
-    if (key === 'studioOneSongDir') {
+    if (key === 'studioOneSongDir' || key === 'videoImportWatchDir') {
       sanitized[key] = validateLocalPathString(val, key, { allowEmpty: true });
     } else if (key === 'roundTripWatchDir' || key === 'exportDir') {
       sanitized[key] = validateLocalPathString(val, key, { allowEmpty: false });
@@ -204,9 +226,18 @@ function sanitizeSettingsPatch(patch) {
         throw createSecurityError('countdownSec 必须是 0 到 30 之间的整数', 400);
       }
       sanitized[key] = n;
-    } else if (key === 'syncBeepEnabled') {
+    } else if (
+      key === 'syncBeepEnabled' ||
+      key === 'desktopChirpPrimary' ||
+      key === 'autoCreateTakeOnRecord' ||
+      key === 'autoGenerateSdrProxy' ||
+      key === 'cfrNormalizeExport' ||
+      key === 'useHardwareEncoder' ||
+      key === 'mdnsEnabled' ||
+      key === 'globalShortcutsEnabled'
+    ) {
       if (typeof val !== 'boolean') {
-        throw createSecurityError('syncBeepEnabled 必须是布尔值', 400);
+        throw createSecurityError(`${key} 必须是布尔值`, 400);
       }
       sanitized[key] = val;
     } else if (key === 'preferredLanIp') {
@@ -218,6 +249,53 @@ function sanitizeSettingsPatch(patch) {
         throw createSecurityError('preferredLanIp 必须是有效的 IPv4 地址或空字符串', 400);
       }
       sanitized[key] = trimmed;
+    } else if (key === 'dawControlMode') {
+      if (typeof val !== 'string' || !ALLOWED_DAW_CONTROL_MODES.has(val)) {
+        throw createSecurityError(`无效的 dawControlMode: ${String(val)}`, 400);
+      }
+      sanitized[key] = val;
+    } else if (key === 'dawMidiOutPort' || key === 'dawMidiInPort') {
+      if (typeof val !== 'string' || val.includes('\0') || /[\r\n]/.test(val)) {
+        throw createSecurityError(`${key} 必须是合法字符串`, 400);
+      }
+      sanitized[key] = val.trim().slice(0, 128);
+    } else if (key === 'hdrExportPolicy') {
+      if (typeof val !== 'string' || !ALLOWED_HDR_POLICIES.has(val)) {
+        throw createSecurityError(`无效的 hdrExportPolicy: ${String(val)}`, 400);
+      }
+      sanitized[key] = val;
+    } else if (key === 'externalCameraType') {
+      if (typeof val !== 'string' || !ALLOWED_EXTERNAL_CAMERA_TYPES.has(val)) {
+        throw createSecurityError(`无效的 externalCameraType: ${String(val)}`, 400);
+      }
+      sanitized[key] = val;
+    } else if (key === 'externalCameraHost') {
+      if (typeof val !== 'string' || val.includes('\0') || /[\s\r\n/\\@]/.test(val.trim())) {
+        throw createSecurityError('externalCameraHost 格式无效', 400);
+      }
+      sanitized[key] = val.trim().slice(0, 128);
+    } else if (key === 'externalCameraStartUrl' || key === 'externalCameraStopUrl') {
+      if (typeof val !== 'string' || val.includes('\0')) {
+        throw createSecurityError(`${key} 必须是字符串`, 400);
+      }
+      const trimmed = val.trim();
+      if (trimmed !== '') {
+        let parsed;
+        try {
+          parsed = new URL(trimmed);
+        } catch {
+          throw createSecurityError(`${key} 必须是合法的 HTTP/HTTPS URL`, 400);
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw createSecurityError(`${key} 仅支持 http/https 协议`, 400);
+        }
+      }
+      sanitized[key] = trimmed.slice(0, 512);
+    } else if (key === 'externalCameraToken') {
+      if (typeof val !== 'string' || val.includes('\0') || /[\r\n]/.test(val)) {
+        throw createSecurityError('externalCameraToken 格式无效', 400);
+      }
+      sanitized[key] = val.trim().slice(0, 256);
     }
   }
   return sanitized;
@@ -261,6 +339,11 @@ function sanitizeExportStemsOptions(options = {}) {
         throw createSecurityError('includeBuiltInFx 必须是布尔值', 400);
       }
       clean.includeBuiltInFx = options.includeBuiltInFx;
+    } else if (key === 'cfrNormalize' || key === 'preserveProResMov' || key === 'applyDriftComp') {
+      if (typeof options[key] !== 'boolean') {
+        throw createSecurityError(`${key} 必须是布尔值`, 400);
+      }
+      clean[key] = options[key];
     } else {
       throw createSecurityError(`不允许的导出分轨选项: ${key}`, 400);
     }
@@ -291,6 +374,16 @@ function sanitizeExportVideoOptions(options = {}) {
         throw createSecurityError(`无效的 audioCodec: ${String(options.audioCodec)}`, 400);
       }
       clean.audioCodec = options.audioCodec;
+    } else if (key === 'hdrPolicy') {
+      if (typeof options.hdrPolicy !== 'string' || !ALLOWED_HDR_POLICIES.has(options.hdrPolicy)) {
+        throw createSecurityError(`无效的 hdrPolicy: ${String(options.hdrPolicy)}`, 400);
+      }
+      clean.hdrPolicy = options.hdrPolicy;
+    } else if (key === 'cfrNormalize' || key === 'useHardwareEncoder' || key === 'applyDriftComp') {
+      if (typeof options[key] !== 'boolean') {
+        throw createSecurityError(`${key} 必须是布尔值`, 400);
+      }
+      clean[key] = options[key];
     } else {
       throw createSecurityError(`不允许的导出视频选项: ${key}`, 400);
     }
@@ -309,11 +402,19 @@ function sanitizeAlignmentPatch(patch) {
     }
     const val = patch[key];
     if (val === undefined) continue;
-    if (key === 'locked') {
+    if (key === 'locked' || key === 'driftCompEnabled') {
       if (typeof val !== 'boolean') {
-        throw createSecurityError('locked 必须是布尔值', 400);
+        throw createSecurityError(`${key} 必须是布尔值`, 400);
       }
-      clean.locked = val;
+      clean[key] = val;
+    } else if (key === 'driftPpm') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw createSecurityError('driftPpm 必须是有限数字', 400);
+      }
+      if (Math.abs(val) > MAX_DRIFT_PPM) {
+        throw createSecurityError(`driftPpm 超出允许范围 (±${MAX_DRIFT_PPM} ppm)`, 400);
+      }
+      clean.driftPpm = val === 0 ? 0 : val;
     } else {
       if (typeof val !== 'number' || !Number.isFinite(val)) {
         throw createSecurityError(`${key} 必须是有限数字`, 400);
@@ -334,8 +435,10 @@ function collectRegisteredTakeMediaPaths(core) {
   for (const take of takes) {
     const candidates = [
       take.videoPath,
+      take.proxyVideoPath,
       take.rawAudioPath,
       take.processedAudioPath,
+      ...(Array.isArray(take.candidateRawAudioPaths) ? take.candidateRawAudioPaths : []),
       take.stemsBundle?.alignedVideoPath,
       take.stemsBundle?.alignedWavPath,
       ...(Array.isArray(take.exports) ? take.exports.map((e) => e?.outputPath) : []),
@@ -486,6 +589,7 @@ function resolveAllowedRevealPath(core, targetPath, { trustedDirs = null } = {})
     settings.exportDir,
     settings.roundTripWatchDir,
     settings.studioOneSongDir,
+    settings.videoImportWatchDir,
     ...(trustedDirs ? Array.from(trustedDirs) : []),
   ]) {
     if (typeof dir === 'string' && dir.trim() && !isUncPath(dir)) {
@@ -820,6 +924,9 @@ module.exports = {
   ALLOWED_IR_EXTS,
   MEDIA_MIME_MAP,
   ALLOWED_SETTINGS_KEYS,
+  ALLOWED_DAW_CONTROL_MODES,
+  ALLOWED_HDR_POLICIES,
+  ALLOWED_EXTERNAL_CAMERA_TYPES,
   ALLOWED_EXPORT_VIDEO_MODES,
   ALLOWED_EXPORT_AUDIO_CODECS,
   ALLOWED_AUDIO_SOURCE_MODES,

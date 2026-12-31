@@ -4,9 +4,12 @@ const fs = require('fs');
 const path = require('path');
 
 const AUDIO_EXTS = new Set(['.wav', '.aif', '.aiff', '.flac', '.mp3', '.m4a']);
+const VIDEO_EXTS = new Set(['.mov', '.mp4', '.m4v', '.mkv', '.webm']);
+const EXCLUDED_SCAN_DIRS = new Set(['cache', 'history', 'autosave', '.git', 'node_modules']);
+const EXCLUDED_FILE_SUFFIXES = ['.peak', '.tmp', '.part', '.crdownload'];
 const PS_LINE_PREFIX = '__TONESYNC_PS__:';
-const DAW_PROCESS_REGEX_PS = '^Studio (?:Pro|One)(?:[\\s._-]|$)';
-const DAW_PROCESS_PATTERN = /^Studio (?:Pro|One)(?:[\s._-]|$)/i;
+const DAW_PROCESS_REGEX_PS = '(?:^Studio (?:Pro|One)|^(?:Fender\\s+)?Studio\\s+(?:Pro|One))(?:[\\s._-]|$)';
+const DAW_PROCESS_PATTERN = /^(?:Fender\s+)?Studio\s+(?:Pro|One)(?:[\s._-]|$)/i;
 
 function isSupportedDawProcessName(processName) {
   return DAW_PROCESS_PATTERN.test(String(processName || '').trim());
@@ -14,8 +17,8 @@ function isSupportedDawProcessName(processName) {
 
 function getDawDisplayName(processName) {
   const name = String(processName || '').trim();
-  if (/^Studio Pro(?:[\s._-]|$)/i.test(name)) return 'Studio Pro';
-  if (/^Studio One(?:[\s._-]|$)/i.test(name)) return 'Studio One';
+  if (/^(?:Fender\s+)?Studio\s+Pro(?:[\s._-]|$)/i.test(name)) return 'Studio Pro';
+  if (/^(?:Fender\s+)?Studio\s+One(?:[\s._-]|$)/i.test(name)) return 'Studio One';
   return 'Studio Pro / Studio One';
 }
 
@@ -23,7 +26,7 @@ function getDawDisplayName(processName) {
 const HOTKEY_MAP = Object.freeze({
   numpad_multiply: Object.freeze({ label: '小键盘 * (默认录音)', vk: 0x6a, ctrl: false }),
   space: Object.freeze({ label: '空格 Space (停止/播放)', vk: 0x20, ctrl: false }),
-  numpad_0: Object.freeze({ label: '小键盘 0 (停止)', vk: 0x60, ctrl: false }),
+  numpad_0: Object.freeze({ label: '小键盘 0 (推荐·确定性停止)', vk: 0x60, ctrl: false }),
   r: Object.freeze({ label: 'R 键', vk: 0x52, ctrl: false }),
   ctrl_r: Object.freeze({ label: 'Ctrl + R', vk: 0x52, ctrl: true }),
 });
@@ -48,6 +51,7 @@ using System.Threading;
 
 public class ToneSyncHotkeyResult {
   public bool Focused { get; set; }
+  public bool ElevatedMismatch { get; set; }
   public uint SentInputs { get; set; }
   public ushort ScanCode { get; set; }
   public bool Extended { get; set; }
@@ -95,6 +99,11 @@ public class ToneSyncWin32 {
     public ushort wParamH;
   }
 
+  [StructLayout(LayoutKind.Sequential)]
+  public struct TOKEN_ELEVATION {
+    public uint TokenIsElevated;
+  }
+
   public const uint INPUT_KEYBOARD = 1;
   public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
   public const uint KEYEVENTF_KEYUP = 0x0002;
@@ -104,6 +113,9 @@ public class ToneSyncWin32 {
   public const int SW_RESTORE = 9;
   public const int ASFW_ANY = -1;
   public const ushort VK_CONTROL = 0x11;
+  public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+  public const uint TOKEN_QUERY = 0x0008;
+  public const int TokenElevation = 20;
 
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
@@ -116,11 +128,60 @@ public class ToneSyncWin32 {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+  [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr hObject);
+  [DllImport("advapi32.dll", SetLastError = true)] public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+  [DllImport("advapi32.dll", SetLastError = true)] public static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, out TOKEN_ELEVATION TokenInformation, int TokenInformationLength, out int ReturnLength);
   [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType);
   [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
   public static int GetInputStructSize() {
     return Marshal.SizeOf(typeof(INPUT));
+  }
+
+  public static bool IsHandleElevated(IntPtr hProcess) {
+    if (hProcess == IntPtr.Zero) return false;
+    IntPtr hToken = IntPtr.Zero;
+    try {
+      if (!OpenProcessToken(hProcess, TOKEN_QUERY, out hToken)) return false;
+      TOKEN_ELEVATION elev;
+      int retLen;
+      if (!GetTokenInformation(hToken, TokenElevation, out elev, Marshal.SizeOf(typeof(TOKEN_ELEVATION)), out retLen)) {
+        return false;
+      }
+      return elev.TokenIsElevated != 0;
+    } finally {
+      if (hToken != IntPtr.Zero) CloseHandle(hToken);
+    }
+  }
+
+  public static bool IsCurrentProcessElevated() {
+    return IsHandleElevated(GetCurrentProcess());
+  }
+
+  public static bool IsProcessElevated(uint pid) {
+    if (pid == 0) return false;
+    IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (hProc == IntPtr.Zero) return false;
+    try {
+      return IsHandleElevated(hProc);
+    } finally {
+      CloseHandle(hProc);
+    }
+  }
+
+  public static bool IsForegroundSameProcess(IntPtr targetHwnd) {
+    if (targetHwnd == IntPtr.Zero || !IsWindow(targetHwnd)) return false;
+    IntPtr fg = GetForegroundWindow();
+    if (fg == IntPtr.Zero) return false;
+    if (fg == targetHwnd) return true;
+    uint targetPid;
+    GetWindowThreadProcessId(targetHwnd, out targetPid);
+    if (targetPid == 0) return false;
+    uint fgPid;
+    GetWindowThreadProcessId(fg, out fgPid);
+    return fgPid == targetPid;
   }
 
   public static ushort GetScanCode(ushort vk, out bool extended) {
@@ -137,12 +198,12 @@ public class ToneSyncWin32 {
   private static bool WaitForForeground(IntPtr hwnd, int maxMs) {
     int waited = 0;
     while (waited <= maxMs) {
-      if (GetForegroundWindow() == hwnd) return true;
+      if (IsForegroundSameProcess(hwnd)) return true;
       if (waited >= maxMs) break;
       Thread.Sleep(20);
       waited += 20;
     }
-    return GetForegroundWindow() == hwnd;
+    return IsForegroundSameProcess(hwnd);
   }
 
   public static bool TryFocusWindow(IntPtr hwnd) {
@@ -151,7 +212,7 @@ public class ToneSyncWin32 {
       ShowWindow(hwnd, SW_RESTORE);
       Thread.Sleep(50);
     }
-    if (GetForegroundWindow() == hwnd) return true;
+    if (IsForegroundSameProcess(hwnd)) return true;
 
     AllowSetForegroundWindow(ASFW_ANY);
     BringWindowToTop(hwnd);
@@ -203,6 +264,21 @@ public class ToneSyncWin32 {
     res.ScanCode = keyScan;
     res.Extended = keyExt;
 
+    if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) {
+      res.Focused = false;
+      res.ForegroundHwnd = GetForegroundWindow().ToInt64();
+      return res;
+    }
+
+    uint targetPid;
+    GetWindowThreadProcessId(hwnd, out targetPid);
+    if (targetPid != 0 && IsProcessElevated(targetPid) && !IsCurrentProcessElevated()) {
+      res.Focused = false;
+      res.ElevatedMismatch = true;
+      res.ForegroundHwnd = GetForegroundWindow().ToInt64();
+      return res;
+    }
+
     if (!TryFocusWindow(hwnd)) {
       res.Focused = false;
       res.ForegroundHwnd = GetForegroundWindow().ToInt64();
@@ -211,7 +287,7 @@ public class ToneSyncWin32 {
 
     Thread.Sleep(50);
     IntPtr fgNow = GetForegroundWindow();
-    if (fgNow != hwnd) {
+    if (!IsForegroundSameProcess(hwnd)) {
       res.Focused = false;
       res.ForegroundHwnd = fgNow.ToInt64();
       return res;
@@ -314,7 +390,7 @@ while ($true) {
     if ($op -eq 'detect') {
       $proc = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '${DAW_PROCESS_REGEX_PS}' -and $_.MainWindowHandle -ne [IntPtr]::Zero } | Sort-Object { [string]::IsNullOrEmpty($_.MainWindowTitle) } | Select-Object -First 1
       if ($proc) {
-        $dawName = if ($proc.ProcessName -match '^Studio Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
+        $dawName = if ($proc.ProcessName -match '^(?:Fender\s+)?Studio\s+Pro(?:[\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
         Emit-ToneSyncResponse ([PSCustomObject]@{
           id = $reqId
           ok = $true
@@ -401,10 +477,25 @@ while ($true) {
         $pidVal = $proc.Id
         $winTitle = $proc.MainWindowTitle
         $procName = $proc.ProcessName
-        $dawName = if ($proc.ProcessName -match '^Studio Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
+        $dawName = if ($proc.ProcessName -match '^(?:Fender\s+)?Studio\s+Pro(?:[\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
       }
       $res = [ToneSyncWin32]::FocusAndSendHotkey($hwnd, [UInt16]$req.vk, [bool]$req.ctrl)
-      if (-not $res.Focused) {
+      if ($res.ElevatedMismatch) {
+        Emit-ToneSyncResponse ([PSCustomObject]@{
+          id = $reqId
+          ok = $true
+          data = [PSCustomObject]@{
+            ok = $false
+            reason = 'uipi_elevation_mismatch'
+            pid = $pidVal
+            processName = $procName
+            dawName = $dawName
+            windowTitle = $winTitle
+            sentInputs = 0
+            message = ($dawName + ' 正以管理员权限运行，受 Windows UIPI 隔离限制无法发送快捷键。建议改用 MCU MIDI 控制，或以相同权限运行两端。')
+          }
+        })
+      } elseif (-not $res.Focused) {
         Emit-ToneSyncResponse ([PSCustomObject]@{
           id = $reqId
           ok = $true
@@ -604,23 +695,26 @@ class StudioOnePsWorker {
   }
 }
 
-const sharedPsWorker = new StudioOnePsWorker();
+// Split dedicated hotkey worker vs background polling worker to prevent head-of-line blocking
+const hotkeyPsWorker = new StudioOnePsWorker();
+const backgroundPsWorker = new StudioOnePsWorker();
 
 async function warmStudioOneHelper() {
   if (process.platform !== 'win32') return { warmed: false };
   try {
-    return await sharedPsWorker.request({ op: 'warm' }, 12000);
+    return await hotkeyPsWorker.request({ op: 'warm' }, 12000);
   } catch {
     return { warmed: false };
   }
 }
 
 function shutdownStudioOneWorker() {
-  sharedPsWorker.dispose();
+  hotkeyPsWorker.dispose();
+  backgroundPsWorker.dispose();
 }
 
 async function probeWin32KeyMapping(vk = 0x6a) {
-  return sharedPsWorker.request({ op: 'probe_win32', vk }, 12000);
+  return hotkeyPsWorker.request({ op: 'probe_win32', vk }, 12000);
 }
 
 async function detectStudioOne() {
@@ -628,7 +722,7 @@ async function detectStudioOne() {
     return { running: false };
   }
   try {
-    const data = await sharedPsWorker.request({ op: 'detect' }, 6000);
+    const data = await backgroundPsWorker.request({ op: 'detect' }, 6000);
     return data || { running: false };
   } catch (err) {
     return { running: false, error: err.message };
@@ -654,8 +748,12 @@ function buildTriggerHotkeyScript(hotkeyId) {
       [PSCustomObject]@{ ok = $false; reason = 'not_running'; message = '未检测到正在运行的 Studio Pro / Studio One 窗口' } | ConvertTo-Json -Compress
       exit 0
     }
-    $dawName = if ($proc.ProcessName -match '^Studio Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
+    $dawName = if ($proc.ProcessName -match '^(?:Fender\\s+)?Studio\\s+Pro(?:[\\s._-]|$)') { 'Studio Pro' } else { 'Studio One' }
     $res = [ToneSyncWin32]::FocusAndSendHotkey($proc.MainWindowHandle, [UInt16]${spec.vk}, $${spec.ctrl ? 'true' : 'false'})
+    if ($res.ElevatedMismatch) {
+      [PSCustomObject]@{ ok = $false; reason = 'uipi_elevation_mismatch'; pid = $proc.Id; processName = $proc.ProcessName; dawName = $dawName; windowTitle = $proc.MainWindowTitle; sentInputs = 0; message = ($dawName + ' 正以管理员权限运行，受 UIPI 隔离限制') } | ConvertTo-Json -Compress
+      exit 0
+    }
     if (-not $res.Focused) {
       [PSCustomObject]@{ ok = $false; reason = 'focus_failed'; pid = $proc.Id; processName = $proc.ProcessName; dawName = $dawName; windowTitle = $proc.MainWindowTitle; sentInputs = [int]$res.SentInputs; message = ('无法将 ' + $dawName + ' 窗口切至前台') } | ConvertTo-Json -Compress
       exit 0
@@ -696,11 +794,16 @@ async function triggerStudioOneHotkey(hotkeyId = 'numpad_multiply', options = {}
     req.targetHwnd = options.targetHwnd;
   }
   try {
-    const res = await sharedPsWorker.request(req, 12000);
+    const res = await hotkeyPsWorker.request(req, 12000);
     if (!res) {
       return { ok: false, reason: 'empty', message: '空响应' };
     }
-    if (res.ok || res.reason === 'focus_failed' || res.reason === 'send_input_failed') {
+    if (
+      res.ok ||
+      res.reason === 'focus_failed' ||
+      res.reason === 'send_input_failed' ||
+      res.reason === 'uipi_elevation_mismatch'
+    ) {
       return { ...res, hotkey: safeHotkeyId };
     }
     return res;
@@ -724,31 +827,35 @@ async function isFileFreeForRead(fullPath) {
     }
   }
   try {
-    const res = await sharedPsWorker.request({ op: 'check_file_unlocked', path: fullPath }, 4000);
+    const res = await backgroundPsWorker.request({ op: 'check_file_unlocked', path: fullPath }, 4000);
     return Boolean(res && res.unlocked);
   } catch {
     return false;
   }
 }
 
+const MAX_CHUNK_SCAN_BYTES = 2 * 1024 * 1024; // 2 MiB ceiling for large Broadcast WAV bext/iXML/PAD headers
+
 /**
- * Validates that an audio file can be opened cleanly and, for WAV containers,
- * that its RIFF/RF64 header is flushed and consistent with the actual file size.
+ * Validates that an audio file can be opened cleanly and that its container header
+ * (WAV RIFF/RF64/BW64, AIFF/AIFC, FLAC) is flushed and consistent with fileSize.
+ * Uses 8-byte chunk-header seeking up to 2 MiB to avoid 4 KB truncation on BWF/iXML files.
  */
 function checkAudioHeaderComplete(fullPath, fileSize) {
   let fd = null;
   try {
+    const actualSize = Number(fileSize);
+    if (!Number.isFinite(actualSize) || actualSize < 16) return false;
+
     fd = fs.openSync(fullPath, 'r');
-    const probeLen = Math.min(fileSize, 4096);
-    if (probeLen < 16) return false;
-    const buf = Buffer.alloc(probeLen);
-    const bytesRead = fs.readSync(fd, buf, 0, probeLen, 0);
-    if (bytesRead < 16) return false;
+    const head = Buffer.alloc(16);
+    const headRead = fs.readSync(fd, head, 0, 16, 0);
+    if (headRead < 16) return false;
 
     // Reject uninitialized all-zero placeholder files
     let allZero = true;
     for (let i = 0; i < 16; i++) {
-      if (buf[i] !== 0) {
+      if (head[i] !== 0) {
         allZero = false;
         break;
       }
@@ -756,41 +863,110 @@ function checkAudioHeaderComplete(fullPath, fileSize) {
     if (allZero) return false;
 
     const ext = path.extname(fullPath).toLowerCase();
-    if (ext === '.wav') {
-      const magic = buf.toString('ascii', 0, 4);
-      if (magic === 'RIFF') {
-        if (bytesRead < 44) return false;
-        if (buf.toString('ascii', 8, 12) !== 'WAVE') return false;
-        const riffSize = buf.readUInt32LE(4);
-        if (riffSize < 36 || riffSize === 0xffffffff) return false;
-        if (fileSize < riffSize + 8) return false;
+    const magic = head.toString('ascii', 0, 4);
 
-        // Walk RIFF subchunks within header buffer to verify `data` chunk if reachable
+    if (ext === '.wav') {
+      if (actualSize < 44) return false;
+      if (head.toString('ascii', 8, 12) !== 'WAVE') return false;
+
+      const chunkHdr = Buffer.alloc(8);
+      const scanLimit = Math.min(actualSize, MAX_CHUNK_SCAN_BYTES);
+
+      if (magic === 'RIFF') {
+        const riffSize = head.readUInt32LE(4);
+        if (riffSize < 36 || riffSize === 0xffffffff) return false;
+        if (actualSize < riffSize + 8) return false;
+
         let offset = 12;
-        while (offset + 8 <= bytesRead) {
-          const chunkId = buf.toString('ascii', offset, offset + 4);
-          const chunkSize = buf.readUInt32LE(offset + 4);
+        let foundData = false;
+        let chunksVisited = 0;
+        while (offset + 8 <= scanLimit && chunksVisited < 512) {
+          chunksVisited += 1;
+          const n = fs.readSync(fd, chunkHdr, 0, 8, offset);
+          if (n < 8) return false;
+          const chunkId = chunkHdr.toString('ascii', 0, 4);
+          const chunkSize = chunkHdr.readUInt32LE(4);
+          if (chunkSize === 0xffffffff) return false;
           if (chunkId === 'data') {
-            if (chunkSize === 0 || chunkSize === 0xffffffff) return false;
-            if (offset + 8 + chunkSize > fileSize) return false;
+            if (chunkSize === 0) return false;
+            if (offset + 8 + chunkSize > actualSize) return false;
+            foundData = true;
             break;
           }
-          if (chunkSize === 0xffffffff) return false;
-          const next = offset + 8 + chunkSize + (chunkSize % 2);
-          if (next <= offset) break;
+          const padded = chunkSize + (chunkSize % 2);
+          const next = offset + 8 + padded;
+          if (next <= offset || next > actualSize) return false;
           offset = next;
         }
-      } else if (magic === 'RF64' || magic === 'BW64') {
-        if (bytesRead < 44) return false;
-        if (buf.toString('ascii', 8, 12) !== 'WAVE') return false;
-        if (buf.toString('ascii', 12, 16) === 'ds64' && bytesRead >= 36) {
-          const riffSize64 = Number(buf.readBigUInt64LE(20));
-          if (riffSize64 > 0 && fileSize < riffSize64 + 8) return false;
-        }
-      } else {
-        return false;
+        return foundData;
       }
+
+      if (magic === 'RF64' || magic === 'BW64') {
+        let offset = 12;
+        let riffSize64 = 0n;
+        let dataSize64 = 0n;
+        let foundDs64 = false;
+        let foundData = false;
+        let chunksVisited = 0;
+        const sizeBig = BigInt(Math.floor(actualSize));
+
+        while (offset + 8 <= scanLimit && chunksVisited < 512) {
+          chunksVisited += 1;
+          const n = fs.readSync(fd, chunkHdr, 0, 8, offset);
+          if (n < 8) return false;
+          const chunkId = chunkHdr.toString('ascii', 0, 4);
+          const chunkSize32 = chunkHdr.readUInt32LE(4);
+
+          if (chunkId === 'ds64') {
+            if (chunkSize32 < 24 || offset + 8 + 24 > actualSize) return false;
+            const dsBuf = Buffer.alloc(24);
+            if (fs.readSync(fd, dsBuf, 0, 24, offset + 8) < 24) return false;
+            riffSize64 = dsBuf.readBigUInt64LE(0);
+            dataSize64 = dsBuf.readBigUInt64LE(8);
+            if (riffSize64 <= 0n || dataSize64 <= 0n) return false;
+            if (sizeBig < riffSize64 + 8n) return false;
+            foundDs64 = true;
+          } else if (chunkId === 'data') {
+            const effectiveDataSize =
+              chunkSize32 === 0xffffffff ? dataSize64 : BigInt(chunkSize32);
+            if (effectiveDataSize <= 0n) return false;
+            if (BigInt(offset + 8) + effectiveDataSize > sizeBig) return false;
+            foundData = true;
+            break;
+          }
+
+          if (chunkSize32 === 0xffffffff && chunkId !== 'data') return false;
+          const padded = chunkSize32 + (chunkSize32 % 2);
+          const next = offset + 8 + padded;
+          if (next <= offset || next > actualSize) return false;
+          offset = next;
+        }
+        return foundDs64 && foundData;
+      }
+
+      return false;
     }
+
+    if (ext === '.aif' || ext === '.aiff') {
+      if (magic !== 'FORM') return false;
+      const formType = head.toString('ascii', 8, 12);
+      if (formType !== 'AIFF' && formType !== 'AIFC') return false;
+      const formSize = head.readUInt32BE(4);
+      if (formSize < 12 || actualSize < formSize + 8) return false;
+      return true;
+    }
+
+    if (ext === '.flac') {
+      if (magic !== 'fLaC' || actualSize < 42) return false;
+      const blockHeaderByte = head[4];
+      const blockType = blockHeaderByte & 0x7f;
+      if (blockType === 127) return false; // Forbidden invalid FLAC metadata block type
+      const blockLen = (head[5] << 16) | (head[6] << 8) | head[7];
+      if (blockType === 0 && blockLen < 34) return false; // STREAMINFO is strictly 34 bytes
+      if (4 + 4 + blockLen > actualSize) return false;
+      return true;
+    }
+
     return true;
   } catch {
     return false;
@@ -799,6 +975,11 @@ function checkAudioHeaderComplete(fullPath, fileSize) {
       try { fs.closeSync(fd); } catch {}
     }
   }
+}
+
+function isExcludedScanFileName(name) {
+  const lower = String(name || '').toLowerCase();
+  return EXCLUDED_FILE_SUFFIXES.some((sfx) => lower.endsWith(sfx));
 }
 
 /**
@@ -817,37 +998,126 @@ function resolveMediaFolder(songDir) {
   return songDir;
 }
 
+/**
+ * Scans a directory up to `maxDepth` (0 = direct children only, 1 = immediate subdirs)
+ * while skipping DAW temporary/cache/autosave folders and `.peak`/`.tmp` artifacts.
+ */
+function walkMatchingFiles(rootDir, extSet, { maxDepth = 1, minBytes = 1024 } = {}) {
+  const out = [];
+  if (!rootDir || !fs.existsSync(rootDir)) return out;
+
+  const visit = (dir, depth) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      if (!name) continue;
+      if (entry.isDirectory()) {
+        if (depth >= maxDepth) continue;
+        if (EXCLUDED_SCAN_DIRS.has(name.toLowerCase()) || name.startsWith('.')) continue;
+        visit(path.join(dir, name), depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (isExcludedScanFileName(name)) continue;
+      const ext = path.extname(name).toLowerCase();
+      if (!extSet.has(ext)) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.size < minBytes) continue;
+        out.push({
+          path: fullPath,
+          fileName: name,
+          sizeBytes: st.size,
+          mtimeMs: st.mtimeMs,
+        });
+      } catch {
+        // Ignore transient locked files
+      }
+    }
+  };
+
+  visit(rootDir, 0);
+  return out;
+}
+
 function listRecentAudioFiles(dirPath, limit = 25) {
   const effective = resolveMediaFolder(dirPath);
   if (!effective || !fs.existsSync(effective)) return [];
-  const entries = fs.readdirSync(effective, { withFileTypes: true });
-  const files = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const ext = path.extname(entry.name).toLowerCase();
-    if (!AUDIO_EXTS.has(ext)) continue;
-    const fullPath = path.join(effective, entry.name);
-    try {
-      const st = fs.statSync(fullPath);
-      if (st.size < 1024) continue;
-      files.push({
-        path: fullPath,
-        fileName: entry.name,
-        sizeBytes: st.size,
-        mtimeMs: st.mtimeMs,
-      });
-    } catch {
-      // Ignore transient locked files
-    }
-  }
+  const files = walkMatchingFiles(effective, AUDIO_EXTS, { maxDepth: 1, minBytes: 1024 });
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return files.slice(0, limit);
 }
 
+function normalizeTitleToken(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/\.(song|project)$/i, '')
+    .replace(/[^a-z0-9\u4e00-\u9fa5]+/g, '');
+}
+
+/**
+ * Compares the active Song name parsed from the DAW window title against the watched song directory.
+ * Non-intrusive weak consistency hint (Issue #26).
+ */
+function checkSongDirTitleConsistency(songDir, windowTitle) {
+  const cleanDir = typeof songDir === 'string' ? songDir.trim() : '';
+  const cleanTitle = typeof windowTitle === 'string' ? windowTitle.trim() : '';
+  if (!cleanDir || !cleanTitle) {
+    return { consistent: true, expectedSongName: null, watchedDirName: null, message: null };
+  }
+
+  let watchedDirName = path.basename(path.resolve(cleanDir));
+  if (watchedDirName.toLowerCase() === 'media') {
+    watchedDirName = path.basename(path.dirname(path.resolve(cleanDir)));
+  }
+
+  // Extract Song name from common DAW titles:
+  // "Studio Pro - MySong.song", "Fender Studio Pro 8 - MySong", "MySong - Studio One"
+  const parts = cleanTitle
+    .split(/\s+[-–—]\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const nonDawParts = parts.filter(
+    (p) => !/^(?:(?:Fender|PreSonus)\s+)?Studio\s+(?:Pro|One)(?:\s+\d+(?:\.\d+)?)?$/i.test(p)
+  );
+  if (nonDawParts.length === 0) {
+    return { consistent: true, expectedSongName: null, watchedDirName, message: null };
+  }
+
+  const expectedSongName = nonDawParts[nonDawParts.length - 1].replace(/\.(song|project)$/i, '').trim();
+  const normExpected = normalizeTitleToken(expectedSongName);
+  const normDir = normalizeTitleToken(watchedDirName);
+  if (!normExpected || !normDir) {
+    return { consistent: true, expectedSongName, watchedDirName, message: null };
+  }
+
+  const consistent = normDir === normExpected || normDir.includes(normExpected) || normExpected.includes(normDir);
+  return {
+    consistent,
+    expectedSongName,
+    watchedDirName,
+    message: consistent
+      ? null
+      : `当前 DAW 打开工程「${expectedSongName}」与监听目录「${watchedDirName}」名称不一致，建议确认工程目录以免漏抓 WAV`,
+  };
+}
+
+function isPathInsideScanRoot(filePath, rootDir) {
+  if (!filePath || !rootDir) return false;
+  const rel = path.relative(path.resolve(rootDir), path.resolve(filePath));
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 /**
  * Watches a Studio One Song `Media/` folder AND a Round-Trip Processed Audio folder.
- * Uses multi-cycle file-size/mtime stability, Windows write-share checks, and WAV RIFF
- * header validation so Studio One finishes flushing its WAV file before capture.
+ * Uses multi-cycle file-size/mtime stability, Windows write-share checks with exponential backoff
+ * during active recording, controlled depth-2 scanning, and full WAV/RF64/AIFF/FLAC header validation.
  */
 class DirectoryAudioWatcher extends EventEmitter {
   constructor({ pollIntervalMs = 700, checkFileUnlocked = null } = {}) {
@@ -860,9 +1130,23 @@ class DirectoryAudioWatcher extends EventEmitter {
     this.roundTripDir = null;
     this.knownRaw = new Map();
     this.knownRoundTrip = new Map();
-    this.pending = new Map(); // `${kind}::${fullPath}` -> { kind, fullPath, size, mtimeMs, stableCount, checking }
+    this.pending = new Map();
     this.timer = null;
     this._configVersion = 0;
+    this._isRecordingActive = false;
+  }
+
+  setRecordingActive(active) {
+    const next = Boolean(active);
+    const wasActive = this._isRecordingActive;
+    this._isRecordingActive = next;
+    // Immediately clear lock backoff when recording stops so newly flushed WAVs capture without delay
+    if (wasActive && !next) {
+      for (const info of this.pending.values()) {
+        info.lockBackoffStep = 0;
+        info.nextUnlockCheckAt = 0;
+      }
+    }
   }
 
   _pendingKey(kind, fullPath) {
@@ -889,7 +1173,7 @@ class DirectoryAudioWatcher extends EventEmitter {
       this.songDir = normalizedSongDir;
       this.rawDir = nextRaw;
       this._clearPendingByKind('raw');
-      this.knownRaw = this._snapshotDir(nextRaw);
+      this.knownRaw = this._snapshotDir(nextRaw, 1);
     }
 
     if (normalizedRtDir !== this.configuredRoundTripDir || nextRt !== this.roundTripDir) {
@@ -897,7 +1181,7 @@ class DirectoryAudioWatcher extends EventEmitter {
       this.configuredRoundTripDir = normalizedRtDir;
       this.roundTripDir = nextRt;
       this._clearPendingByKind('roundtrip');
-      this.knownRoundTrip = this._snapshotDir(nextRt);
+      this.knownRoundTrip = this._snapshotDir(nextRt, 0);
     }
 
     this._ensureTimer();
@@ -906,27 +1190,12 @@ class DirectoryAudioWatcher extends EventEmitter {
   /**
    * Captures a COMPLETE snapshot of every audio file in `dirPath` (no 500-file truncation).
    */
-  _snapshotDir(dirPath) {
+  _snapshotDir(dirPath, maxDepth = 1) {
     const map = new Map();
     if (!dirPath || !fs.existsSync(dirPath)) return map;
-    let entries;
-    try {
-      entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return map;
-    }
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!AUDIO_EXTS.has(ext)) continue;
-      const fullPath = path.join(dirPath, entry.name);
-      try {
-        const st = fs.statSync(fullPath);
-        if (st.size < 1024) continue;
-        map.set(fullPath, { size: st.size, mtimeMs: st.mtimeMs });
-      } catch {
-        // Ignore transient locked files
-      }
+    const files = walkMatchingFiles(dirPath, AUDIO_EXTS, { maxDepth, minBytes: 1024 });
+    for (const f of files) {
+      map.set(f.path, { size: f.sizeBytes, mtimeMs: f.mtimeMs });
     }
     return map;
   }
@@ -948,7 +1217,7 @@ class DirectoryAudioWatcher extends EventEmitter {
         this._clearPendingByKind('raw');
         this.rawDir = resolved;
         // When `<songDir>/Media/` is newly created while watching, treat files inside it as fresh captures
-        this.knownRaw = upgradedToMedia ? new Map() : this._snapshotDir(resolved);
+        this.knownRaw = upgradedToMedia ? new Map() : this._snapshotDir(resolved, 1);
       }
     }
     if (this.configuredRoundTripDir && !this.roundTripDir && fs.existsSync(this.configuredRoundTripDir)) {
@@ -966,44 +1235,29 @@ class DirectoryAudioWatcher extends EventEmitter {
     this._checkPending();
 
     if (this.rawDir && fs.existsSync(this.rawDir)) {
-      this._scanFolder(this.rawDir, this.knownRaw, 'raw');
+      this._scanFolder(this.rawDir, this.knownRaw, 'raw', 1);
     }
     if (this.roundTripDir && fs.existsSync(this.roundTripDir)) {
-      this._scanFolder(this.roundTripDir, this.knownRoundTrip, 'roundtrip');
+      this._scanFolder(this.roundTripDir, this.knownRoundTrip, 'roundtrip', 0);
     }
   }
 
-  _scanFolder(dirPath, knownMap, kind) {
-    let entries;
-    try {
-      entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!AUDIO_EXTS.has(ext)) continue;
-      const fullPath = path.join(dirPath, entry.name);
-      let st;
-      try {
-        st = fs.statSync(fullPath);
-      } catch {
-        continue;
-      }
-      if (st.size < 1024) continue;
-
-      const prev = knownMap.get(fullPath);
-      if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
-        const key = this._pendingKey(kind, fullPath);
+  _scanFolder(dirPath, knownMap, kind, maxDepth = 1) {
+    const files = walkMatchingFiles(dirPath, AUDIO_EXTS, { maxDepth, minBytes: 1024 });
+    for (const f of files) {
+      const prev = knownMap.get(f.path);
+      if (!prev || prev.size !== f.sizeBytes || prev.mtimeMs !== f.mtimeMs) {
+        const key = this._pendingKey(kind, f.path);
         if (!this.pending.has(key)) {
           this.pending.set(key, {
             kind,
-            fullPath,
-            size: st.size,
-            mtimeMs: st.mtimeMs,
+            fullPath: f.path,
+            size: f.sizeBytes,
+            mtimeMs: f.mtimeMs,
             stableCount: 0,
             checking: false,
+            lockBackoffStep: 0,
+            nextUnlockCheckAt: 0,
           });
         }
       }
@@ -1011,10 +1265,11 @@ class DirectoryAudioWatcher extends EventEmitter {
   }
 
   _checkPending() {
+    const now = Date.now();
     for (const [key, info] of Array.from(this.pending.entries())) {
       if (info.checking) continue;
       const expectedDir = info.kind === 'raw' ? this.rawDir : this.roundTripDir;
-      if (!expectedDir || path.resolve(path.dirname(info.fullPath)) !== path.resolve(expectedDir)) {
+      if (!expectedDir || !isPathInsideScanRoot(info.fullPath, expectedDir)) {
         this.pending.delete(key);
         continue;
       }
@@ -1030,19 +1285,24 @@ class DirectoryAudioWatcher extends EventEmitter {
       if (st.size === info.size && st.mtimeMs === info.mtimeMs && st.size >= 1024) {
         info.stableCount += 1;
         if (info.stableCount >= 2) {
+          if (info.nextUnlockCheckAt && now < info.nextUnlockCheckAt) {
+            continue;
+          }
           this._verifyAndEmit(key, info, st);
         }
       } else {
         info.size = st.size;
         info.mtimeMs = st.mtimeMs;
         info.stableCount = 0;
+        info.lockBackoffStep = 0;
+        info.nextUnlockCheckAt = 0;
       }
     }
   }
 
   _verifyAndEmit(key, info, st) {
     if (!checkAudioHeaderComplete(info.fullPath, st.size)) {
-      // Keep waiting while WAV RIFF header is still unflushed
+      // Keep waiting while WAV/RF64/AIFF/FLAC header is still unflushed
       info.stableCount = 1;
       return;
     }
@@ -1058,8 +1318,14 @@ class DirectoryAudioWatcher extends EventEmitter {
           return;
         }
         if (!unlocked) {
-          // Writer still holds open write handle; stay pending and re-check on subsequent ticks
+          // Writer still holds open write handle; apply exponential backoff during active recording
           info.stableCount = 1;
+          if (this._isRecordingActive) {
+            const backoffSchedule = [700, 1500, 3000];
+            const delayMs = backoffSchedule[Math.min(info.lockBackoffStep || 0, backoffSchedule.length - 1)];
+            info.lockBackoffStep = (info.lockBackoffStep || 0) + 1;
+            info.nextUnlockCheckAt = Date.now() + delayMs;
+          }
           return;
         }
         let st2;
@@ -1108,9 +1374,158 @@ class DirectoryAudioWatcher extends EventEmitter {
   }
 }
 
+/**
+ * Watches an optional local video import hot-folder (e.g. USB/iCloud/SSD copy destination)
+ * for newly arrived `.mov/.mp4/.m4v/.mkv/.webm` files (Issue #19).
+ */
+class DirectoryVideoWatcher extends EventEmitter {
+  constructor({ pollIntervalMs = 800, checkFileUnlocked = null } = {}) {
+    super();
+    this.pollIntervalMs = Math.max(50, Number(pollIntervalMs) || 800);
+    this._checkFileUnlocked = typeof checkFileUnlocked === 'function' ? checkFileUnlocked : isFileFreeForRead;
+    this.watchDir = null;
+    this.knownFiles = new Map();
+    this.pending = new Map();
+    this.timer = null;
+    this._configVersion = 0;
+  }
+
+  configure(watchDir) {
+    const normalized = watchDir ? String(watchDir).trim() : null;
+    const nextDir = normalized && fs.existsSync(normalized) ? path.resolve(normalized) : null;
+    if (nextDir === this.watchDir) {
+      if (nextDir) this._ensureTimer();
+      return;
+    }
+    this._configVersion += 1;
+    this.watchDir = nextDir;
+    this.pending.clear();
+    this.knownFiles = this._snapshotDir(nextDir);
+    if (nextDir) {
+      this._ensureTimer();
+    } else if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  _snapshotDir(dirPath) {
+    const map = new Map();
+    if (!dirPath || !fs.existsSync(dirPath)) return map;
+    const files = walkMatchingFiles(dirPath, VIDEO_EXTS, { maxDepth: 0, minBytes: 1024 });
+    for (const f of files) {
+      map.set(f.path, { size: f.sizeBytes, mtimeMs: f.mtimeMs });
+    }
+    return map;
+  }
+
+  _ensureTimer() {
+    if (this.timer) return;
+    this.timer = setInterval(() => this._poll(), this.pollIntervalMs);
+    if (this.timer.unref) this.timer.unref();
+  }
+
+  _poll() {
+    if (!this.watchDir || !fs.existsSync(this.watchDir)) return;
+    this._checkPending();
+    const files = walkMatchingFiles(this.watchDir, VIDEO_EXTS, { maxDepth: 0, minBytes: 1024 });
+    for (const f of files) {
+      const prev = this.knownFiles.get(f.path);
+      if (!prev || prev.size !== f.sizeBytes || prev.mtimeMs !== f.mtimeMs) {
+        if (!this.pending.has(f.path)) {
+          this.pending.set(f.path, {
+            fullPath: f.path,
+            size: f.sizeBytes,
+            mtimeMs: f.mtimeMs,
+            stableCount: 0,
+            checking: false,
+          });
+        }
+      }
+    }
+  }
+
+  _checkPending() {
+    for (const [fullPath, info] of Array.from(this.pending.entries())) {
+      if (info.checking) continue;
+      if (!this.watchDir || !isPathInsideScanRoot(fullPath, this.watchDir)) {
+        this.pending.delete(fullPath);
+        continue;
+      }
+      let st;
+      try {
+        st = fs.statSync(fullPath);
+      } catch {
+        this.pending.delete(fullPath);
+        continue;
+      }
+      if (st.size === info.size && st.mtimeMs === info.mtimeMs && st.size >= 1024) {
+        info.stableCount += 1;
+        if (info.stableCount >= 2) {
+          this._verifyAndEmit(fullPath, info);
+        }
+      } else {
+        info.size = st.size;
+        info.mtimeMs = st.mtimeMs;
+        info.stableCount = 0;
+      }
+    }
+  }
+
+  _verifyAndEmit(fullPath, info) {
+    const versionAtStart = this._configVersion;
+    info.checking = true;
+    Promise.resolve(this._checkFileUnlocked(fullPath))
+      .then((unlocked) => {
+        info.checking = false;
+        if (this._configVersion !== versionAtStart || this.pending.get(fullPath) !== info) return;
+        if (!unlocked) {
+          info.stableCount = 1;
+          return;
+        }
+        let st2;
+        try {
+          st2 = fs.statSync(fullPath);
+        } catch {
+          this.pending.delete(fullPath);
+          return;
+        }
+        if (st2.size !== info.size || st2.mtimeMs !== info.mtimeMs || st2.size < 1024) {
+          info.size = st2.size;
+          info.mtimeMs = st2.mtimeMs;
+          info.stableCount = 0;
+          return;
+        }
+        this.pending.delete(fullPath);
+        this.knownFiles.set(fullPath, { size: st2.size, mtimeMs: st2.mtimeMs });
+        this.emit('new-video', {
+          path: fullPath,
+          fileName: path.basename(fullPath),
+          sizeBytes: st2.size,
+          mtimeMs: st2.mtimeMs,
+        });
+      })
+      .catch(() => {
+        info.checking = false;
+        if (this.pending.get(fullPath) === info) info.stableCount = 1;
+      });
+  }
+
+  stop() {
+    this._configVersion += 1;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.pending.clear();
+  }
+}
+
 module.exports = {
   HOTKEY_MAP,
   DAW_PROCESS_PATTERN,
+  DAW_PROCESS_REGEX_PS,
+  WIN32_CSHARP_SOURCE,
   isSupportedDawProcessName,
   getDawDisplayName,
   isValidHotkeyId,
@@ -1125,5 +1540,7 @@ module.exports = {
   isFileFreeForRead,
   resolveMediaFolder,
   listRecentAudioFiles,
+  checkSongDirTitleConsistency,
   DirectoryAudioWatcher,
+  DirectoryVideoWatcher,
 };

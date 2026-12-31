@@ -668,6 +668,15 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
     reliability = 'medium';
   }
 
+  const drift =
+    options.estimateDrift === false
+      ? { driftPpm: 0, totalDriftMs: 0, driftR2: null, driftCompEnabled: false, validWindows: 0 }
+      : estimateClockDrift(videoPcm, audioPcm, finalOffsetMs, { sampleRate });
+
+  if (drift.driftCompEnabled && Number.isFinite(drift.offsetAtZeroMs)) {
+    finalOffsetMs = drift.offsetAtZeroMs;
+  }
+
   return {
     offsetMs: Number(finalOffsetMs.toFixed(2)),
     coarseOffsetMs: Number(coarseOffsetMs.toFixed(2)),
@@ -675,8 +684,207 @@ function alignAudioTracks(videoPcm, audioPcm, options = {}) {
     zScore: Number(fineZScore.toFixed(2)),
     coarseZScore: Number(coarse.zScore.toFixed(2)),
     peakRatio: Number(bestPeakRatio.toFixed(2)),
+    driftPpm: drift.driftCompEnabled ? Number(drift.driftPpm.toFixed(2)) : 0,
+    totalDriftMs: drift.driftCompEnabled ? Number(drift.totalDriftMs.toFixed(2)) : 0,
+    driftR2: drift.driftR2 !== null ? Number(drift.driftR2.toFixed(4)) : null,
+    driftCompEnabled: Boolean(drift.driftCompEnabled),
     method,
     reliability,
+  };
+}
+
+/**
+ * Fast Stage-1 500 Hz onset-envelope cross-correlation scorer for Tier-3 automatic video-to-take pairing.
+ */
+function scoreEnvelopeMatch(videoPcm, audioPcm, { sampleRate = 16000, maxOffsetSec = 30 } = {}) {
+  try {
+    if (!videoPcm || !audioPcm || videoPcm.length < sampleRate * 0.5 || audioPcm.length < sampleRate * 0.5) {
+      return { matched: false, offsetMs: 0, zScore: 0, peakRatio: 0 };
+    }
+    const envV = buildOnsetEnvelope(videoPcm, sampleRate, 500);
+    const envA = buildOnsetEnvelope(audioPcm, sampleRate, 500);
+    const maxLagEnv = Math.round(maxOffsetSec * envV.actualEnvRate);
+    const corr = crossCorrelate(envV.envelope, envA.envelope, {
+      maxLagSamples: maxLagEnv,
+      gccPhat: false,
+      exclusionRadius: Math.round(0.18 * envV.actualEnvRate),
+    });
+    const offsetMs = Number(((corr.subSampleLag / envV.actualEnvRate) * 1000).toFixed(2));
+    const zScore = Number((corr.zScore || 0).toFixed(2));
+    const peakRatio = Number((corr.peakRatio || 0).toFixed(2));
+    return {
+      matched: zScore >= 6.0 && peakRatio >= 1.2,
+      offsetMs,
+      zScore,
+      peakRatio,
+    };
+  } catch {
+    return { matched: false, offsetMs: 0, zScore: 0, peakRatio: 0 };
+  }
+}
+
+/**
+ * Multi-window GCC-PHAT crystal clock drift estimator (Issue #23).
+ * Sign convention: offsetSec(t) = offset0 + (driftPpm * 1e-6) * t
+ * where t is audioTimeSec and videoTimeSec = audioTimeSec + offsetSec(t).
+ * Enables compensation ONLY when all four strict gates pass:
+ *   overlap >= 45s, validWindows >= 3 (each zScore >= 7.5, peakRatio >= 1.35),
+ *   weighted R^2 >= 0.85, |driftPpm| <= 500, and |totalDriftMs| >= 5.0ms.
+ */
+function estimateClockDrift(videoPcm, audioPcm, baseOffsetMs, { sampleRate = 16000 } = {}) {
+  const disabled = {
+    driftPpm: 0,
+    totalDriftMs: 0,
+    driftR2: null,
+    driftCompEnabled: false,
+    offsetAtZeroMs: baseOffsetMs,
+    validWindows: 0,
+  };
+
+  if (!videoPcm || !audioPcm || !Number.isFinite(baseOffsetMs)) return disabled;
+  const shiftSamples = Math.round((baseOffsetMs / 1000) * sampleRate);
+  const overlapStartA = Math.max(0, -shiftSamples);
+  const overlapEndA = Math.min(audioPcm.length, videoPcm.length - shiftSamples);
+  const overlapLen = overlapEndA - overlapStartA;
+  const overlapSec = overlapLen / sampleRate;
+  if (overlapSec < 45) return disabled;
+
+  // Locate active playing region (> -45 dBFS RMS on 1s blocks) inside the strict overlap
+  const activeRmsThreshold = Math.pow(10, -45 / 20); // ~0.005623
+  const blockLen = sampleRate;
+  let activeStartA = -1;
+  let activeEndA = -1;
+  for (let pos = overlapStartA; pos + blockLen <= overlapEndA; pos += blockLen) {
+    let sumSq = 0;
+    for (let i = pos; i < pos + blockLen; i += 4) {
+      const s = audioPcm[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(blockLen / 4)));
+    if (rms >= activeRmsThreshold) {
+      if (activeStartA === -1) activeStartA = pos;
+      activeEndA = pos + blockLen;
+    }
+  }
+  if (activeStartA === -1 || activeEndA - activeStartA < 30 * sampleRate) {
+    return disabled;
+  }
+
+  const activeSpanSec = (activeEndA - activeStartA) / sampleRate;
+  const numWindows = activeSpanSec >= 90 ? 5 : 3;
+  const winSec = Math.min(10, Math.max(6, activeSpanSec / (numWindows + 1)));
+  const winSamples = Math.round(winSec * sampleRate);
+  const padSamples = Math.round(0.2 * sampleRate);
+  const searchRadiusSamples = Math.round(0.08 * sampleRate); // ±80 ms around baseOffsetMs
+
+  const usableSpan = Math.max(0, (activeEndA - activeStartA) - winSamples);
+  const points = [];
+
+  for (let k = 0; k < numWindows; k++) {
+    const frac = numWindows > 1 ? k / (numWindows - 1) : 0.5;
+    const aStart = Math.round(activeStartA + frac * usableSpan);
+    const aEnd = Math.min(overlapEndA, aStart + winSamples);
+    if (aEnd - aStart < sampleRate * 2) continue;
+
+    const vCenterStart = aStart + shiftSamples;
+    const vStart = Math.max(0, vCenterStart - padSamples);
+    const vEnd = Math.min(videoPcm.length, vCenterStart + (aEnd - aStart) + padSamples);
+    if (vEnd - vStart < sampleRate * 2) continue;
+
+    const aSlice = audioPcm.subarray(aStart, aEnd);
+    const vSlice = videoPcm.subarray(vStart, vEnd);
+    const baseOffsetSamples = vStart - aStart;
+    const expectedSliceLag = shiftSamples - baseOffsetSamples;
+
+    const hpV = suppressExtremeClickOutliers(highPassFilter(vSlice, sampleRate, 200));
+    const hpA = highPassFilter(aSlice, sampleRate, 200);
+    const corr = crossCorrelate(hpV, hpA, {
+      minLagSamples: expectedSliceLag - searchRadiusSamples,
+      maxLagSamples: expectedSliceLag + searchRadiusSamples,
+      gccPhat: true,
+      exclusionRadius: Math.round(0.015 * sampleRate),
+    });
+
+    if (
+      corr.zScore >= 7.5 &&
+      corr.peakRatio >= 1.35 &&
+      Math.abs(corr.bestLag - expectedSliceLag) <= searchRadiusSamples
+    ) {
+      const localOffsetSec = (baseOffsetSamples + corr.subSampleLag) / sampleRate;
+      const centerTimeSec = (aStart + (aEnd - aStart) * 0.5) / sampleRate;
+      points.push({
+        t: centerTimeSec,
+        y: localOffsetSec,
+        w: Math.max(1, corr.zScore),
+      });
+    }
+  }
+
+  if (points.length < 3) {
+    return { ...disabled, validWindows: points.length };
+  }
+
+  // Weighted least-squares linear regression: y = intercept + slope * t
+  let sumW = 0;
+  let sumWT = 0;
+  let sumWY = 0;
+  for (const p of points) {
+    sumW += p.w;
+    sumWT += p.w * p.t;
+    sumWY += p.w * p.y;
+  }
+  const meanT = sumWT / sumW;
+  const meanY = sumWY / sumW;
+
+  let covTY = 0;
+  let varT = 0;
+  let varY = 0;
+  for (const p of points) {
+    const dt = p.t - meanT;
+    const dy = p.y - meanY;
+    covTY += p.w * dt * dy;
+    varT += p.w * dt * dt;
+    varY += p.w * dy * dy;
+  }
+  if (varT <= 1e-9) {
+    return { ...disabled, validWindows: points.length };
+  }
+
+  const slope = covTY / varT;
+  const intercept = meanY - slope * meanT;
+  let ssRes = 0;
+  for (const p of points) {
+    const pred = intercept + slope * p.t;
+    const err = p.y - pred;
+    ssRes += p.w * err * err;
+  }
+  const r2 = varY > 1e-15 ? Math.max(0, 1 - ssRes / varY) : 0;
+
+  const driftPpm = slope * 1e6;
+  const totalDriftMs = slope * overlapSec * 1000;
+  const passed =
+    r2 >= 0.85 &&
+    Math.abs(driftPpm) <= 500 &&
+    Math.abs(totalDriftMs) >= 5.0;
+
+  if (!passed) {
+    return {
+      driftPpm: 0,
+      totalDriftMs: 0,
+      driftR2: r2,
+      driftCompEnabled: false,
+      offsetAtZeroMs: baseOffsetMs,
+      validWindows: points.length,
+    };
+  }
+
+  return {
+    driftPpm,
+    totalDriftMs,
+    driftR2: r2,
+    driftCompEnabled: true,
+    offsetAtZeroMs: intercept * 1000,
+    validWindows: points.length,
   };
 }
 
@@ -717,6 +925,8 @@ module.exports = {
   highPassFilter,
   buildOnsetEnvelope,
   crossCorrelate,
+  scoreEnvelopeMatch,
+  estimateClockDrift,
   alignAudioTracks,
   computeWaveformPeaks,
 };

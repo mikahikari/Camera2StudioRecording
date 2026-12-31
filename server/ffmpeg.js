@@ -1,4 +1,5 @@
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const ffmpegStaticPath = require('ffmpeg-static');
@@ -335,6 +336,136 @@ async function probeDurationByDemux(filePath, { signal = null, timeoutMs = 30000
   }
 }
 
+function parseRateExpr(expr) {
+  if (!expr || typeof expr !== 'string' || expr === '0/0') return null;
+  if (expr.includes('/')) {
+    const [num, den] = expr.split('/').map(Number);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0 && num > 0) {
+      return Number((num / den).toFixed(4));
+    }
+    return null;
+  }
+  const n = Number(expr);
+  return Number.isFinite(n) && n > 0 ? Number(n.toFixed(4)) : null;
+}
+
+function nearestStandardFps(fps) {
+  const standards = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60];
+  const val = Number(fps);
+  if (!Number.isFinite(val) || val <= 0) return 30;
+  let best = 30;
+  let minDiff = Infinity;
+  for (const s of standards) {
+    const d = Math.abs(val - s);
+    if (d < minDiff) {
+      minDiff = d;
+      best = s;
+    }
+  }
+  return best;
+}
+
+function extractVideoRotation(videoStream) {
+  if (!videoStream) return 0;
+  let raw = null;
+  if (Array.isArray(videoStream.side_data_list)) {
+    for (const sd of videoStream.side_data_list) {
+      if (sd && sd.rotation !== undefined && sd.rotation !== null) {
+        raw = Number(sd.rotation);
+        break;
+      }
+    }
+  }
+  if (raw === null && videoStream.tags && videoStream.tags.rotate !== undefined) {
+    raw = Number(videoStream.tags.rotate);
+  }
+  if (!Number.isFinite(raw)) return 0;
+  const norm = ((Math.round(raw) % 360) + 360) % 360;
+  if (norm === 90 || norm === 180 || norm === 270) return norm;
+  return 0;
+}
+
+function detectHdrFormat(videoStream) {
+  if (!videoStream) return 'sdr';
+  const sideData = Array.isArray(videoStream.side_data_list) ? videoStream.side_data_list : [];
+  const hasDovi = sideData.some((sd) => {
+    const t = String(sd?.side_data_type || '').toLowerCase();
+    return t.includes('dovi') || t.includes('dolby vision');
+  });
+  if (hasDovi) return 'dolby_vision';
+  const trc = String(videoStream.color_transfer || '').toLowerCase();
+  if (trc === 'arib-std-b67') return 'hlg';
+  if (trc === 'smpte2084') return 'pq';
+  return 'sdr';
+}
+
+function parseIsoTimestampMs(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+let cachedFfmpegCapabilities = null;
+
+async function detectFfmpegCapabilities({ forceRefresh = false } = {}) {
+  if (cachedFfmpegCapabilities && !forceRefresh) {
+    return cachedFfmpegCapabilities;
+  }
+  const caps = {
+    h264Hw: null,
+    hevcHw: null,
+    encoders: {
+      h264_nvenc: false,
+      h264_qsv: false,
+      h264_amf: false,
+      hevc_nvenc: false,
+      hevc_qsv: false,
+      hevc_amf: false,
+      libx264: false,
+      libx265: false,
+    },
+    filters: {
+      zscale: false,
+      tonemap: false,
+      soxr: false,
+    },
+  };
+
+  try {
+    const { stdout: encOut } = await runProcess(ffmpegPath, ['-hide_banner', '-encoders'], { timeoutMs: 8000 });
+    for (const name of Object.keys(caps.encoders)) {
+      caps.encoders[name] = new RegExp(`\\b${name}\\b`).test(encOut);
+    }
+    if (caps.encoders.h264_nvenc) caps.h264Hw = 'h264_nvenc';
+    else if (caps.encoders.h264_qsv) caps.h264Hw = 'h264_qsv';
+    else if (caps.encoders.h264_amf) caps.h264Hw = 'h264_amf';
+
+    if (caps.encoders.hevc_nvenc) caps.hevcHw = 'hevc_nvenc';
+    else if (caps.encoders.hevc_qsv) caps.hevcHw = 'hevc_qsv';
+    else if (caps.encoders.hevc_amf) caps.hevcHw = 'hevc_amf';
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const { stdout: fltOut } = await runProcess(ffmpegPath, ['-hide_banner', '-filters'], { timeoutMs: 8000 });
+    caps.filters.zscale = /\bzscale\b/.test(fltOut);
+    caps.filters.tonemap = /\btonemap\b/.test(fltOut);
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const { stdout: verOut } = await runProcess(ffmpegPath, ['-version'], { timeoutMs: 6000 });
+    caps.filters.soxr = /--enable-libsoxr\b/.test(verOut);
+  } catch {
+    // Non-fatal
+  }
+
+  cachedFfmpegCapabilities = caps;
+  return caps;
+}
+
 async function probeMedia(filePath, { signal = null, timeoutMs = 60000 } = {}) {
   if (!filePath || !fs.existsSync(filePath)) {
     throw new Error(`找不到媒体文件: ${filePath}`);
@@ -357,15 +488,15 @@ async function probeMedia(filePath, { signal = null, timeoutMs = 60000 } = {}) {
     streams.find((s) => s.codec_type === 'video' && Number(s.disposition?.attached_pic) !== 1) || null;
   const audioStream = streams.find((s) => s.codec_type === 'audio') || null;
 
-  let fps = null;
-  const rateExpr =
-    (videoStream?.avg_frame_rate && videoStream.avg_frame_rate !== '0/0' && videoStream.avg_frame_rate) ||
-    (videoStream?.r_frame_rate && videoStream.r_frame_rate !== '0/0' && videoStream.r_frame_rate) ||
-    null;
-  if (rateExpr && rateExpr.includes('/')) {
-    const [num, den] = rateExpr.split('/').map(Number);
-    if (den > 0 && num > 0) fps = Number((num / den).toFixed(2));
-  }
+  const avgFps = parseRateExpr(videoStream?.avg_frame_rate);
+  const rFps = parseRateExpr(videoStream?.r_frame_rate);
+  const rawFps = avgFps || rFps || null;
+  const fps = rawFps !== null ? Number(rawFps.toFixed(2)) : null;
+  const isVfrSuspected = Boolean(
+    avgFps &&
+    rFps &&
+    (Math.abs(avgFps - rFps) / Math.max(avgFps, rFps) > 0.015 || (rFps > 100 && avgFps < 70))
+  );
 
   const formatDur = parsePositiveNumber(info.format?.duration);
   const streamDur = Math.max(
@@ -390,20 +521,57 @@ async function probeMedia(filePath, { signal = null, timeoutMs = 60000 } = {}) {
   }
 
   const stat = fs.statSync(filePath);
+  const rotation = extractVideoRotation(videoStream);
+  const width = videoStream ? Number(videoStream.width) || 0 : 0;
+  const height = videoStream ? Number(videoStream.height) || 0 : 0;
+  const swapDims = rotation === 90 || rotation === 270;
+  const displayWidth = swapDims ? height : width;
+  const displayHeight = swapDims ? width : height;
+
+  const videoStartSec = Number.isFinite(Number(videoStream?.start_time)) ? Number(videoStream.start_time) : 0;
+  const audioStartSec = Number.isFinite(Number(audioStream?.start_time)) ? Number(audioStream.start_time) : 0;
+  const avStartSkewMs =
+    videoStream && audioStream
+      ? Number(((audioStartSec - videoStartSec) * 1000).toFixed(2))
+      : 0;
+
+  const formatTags = info.format?.tags || {};
+  const capturedAtMs =
+    parseIsoTimestampMs(formatTags['com.apple.quicktime.creationdate']) ||
+    parseIsoTimestampMs(formatTags.creation_time) ||
+    parseIsoTimestampMs(videoStream?.tags?.creation_time) ||
+    Math.max(0, Math.round(stat.mtimeMs - durationSec * 1000));
+
   return {
     path: filePath,
     fileName: path.basename(filePath),
     sizeBytes: stat.size,
     mtimeMs: stat.mtimeMs,
+    capturedAtMs,
     durationSec: Number(durationSec.toFixed(4)),
     hasVideo: Boolean(videoStream),
     hasAudio: Boolean(audioStream),
+    avStartSkewMs,
     video: videoStream
       ? {
           codec: videoStream.codec_name,
-          width: videoStream.width,
-          height: videoStream.height,
+          codecTag: videoStream.codec_tag_string || null,
+          profile: videoStream.profile || null,
+          pixFmt: videoStream.pix_fmt || null,
+          colorPrimaries: videoStream.color_primaries || null,
+          colorTrc: videoStream.color_transfer || null,
+          colorSpace: videoStream.color_space || null,
+          hdrFormat: detectHdrFormat(videoStream),
+          width,
+          height,
+          rotation,
+          displayWidth,
+          displayHeight,
           fps,
+          avgFps,
+          rFps,
+          isVfrSuspected,
+          startTimeSec: Number(videoStartSec.toFixed(6)),
         }
       : null,
     audio: audioStream
@@ -412,6 +580,7 @@ async function probeMedia(filePath, { signal = null, timeoutMs = 60000 } = {}) {
           sampleRate: Number(audioStream.sample_rate) || 48000,
           channels: Number(audioStream.channels) || 2,
           bitDepth: audioStream.bits_per_raw_sample || audioStream.bits_per_sample || null,
+          startTimeSec: Number(audioStartSec.toFixed(6)),
         }
       : null,
   };
@@ -585,6 +754,23 @@ function buildFxFilterSteps({
   return parts;
 }
 
+function buildDriftCompSteps({ inputLabel, driftPpm = 0, useSoxr = false, outputLabel = 'g_drift' }) {
+  const ppm = Number(driftPpm) || 0;
+  if (!Number.isFinite(ppm) || Math.abs(ppm) < 0.5) {
+    return { steps: [], outputLabel: inputLabel };
+  }
+  const clampedPpm = Math.max(-500, Math.min(500, ppm));
+  const sr = 48000;
+  const adjustedRate = (sr * (1 - clampedPpm * 1e-6)).toFixed(6);
+  const resampler = useSoxr ? `aresample=${sr}:resampler=soxr:precision=28` : `aresample=${sr}`;
+  return {
+    steps: [
+      `[${inputLabel}]aformat=sample_fmts=fltp:sample_rates=${sr}:channel_layouts=stereo,asetrate=${adjustedRate},${resampler},aformat=sample_fmts=fltp:sample_rates=${sr}:channel_layouts=stereo[${outputLabel}]`,
+    ],
+    outputLabel,
+  };
+}
+
 /**
  * Sample-accurately shifts a 48 kHz stereo audio stream to align with video t=0.000:
  *   - offsetMs > 0: prepend exact sample count of digital silence via anullsrc + concat
@@ -627,6 +813,183 @@ function buildTimeAlignSteps({ inputLabel, offsetMs, targetDurationSec, outputLa
   ];
 }
 
+/**
+ * Losslessly remuxes a streamed MediaRecorder recording into a clean faststart container
+ * without `-shortest` (preserving full audio/video tails). Supports `salvage: true` for
+ * interrupted recordings and enforces `-tag:v hvc1` for HEVC streams.
+ */
+async function remuxStreamRecording({
+  inputPath,
+  outputPath,
+  salvage = false,
+  codecHint = '',
+  signal = null,
+  timeoutMs = 120000,
+}) {
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  let isHevc = /hvc1|hevc|h265/i.test(String(codecHint || ''));
+  if (!isHevc) {
+    try {
+      const meta = await probeMedia(inputPath, { signal, timeoutMs: 20000 });
+      isHevc = String(meta.video?.codec || '').toLowerCase() === 'hevc';
+    } catch {
+      // Salvage streams may fail initial probe; continue with remux
+    }
+  }
+
+  const args = ['-y', '-v', 'error'];
+  if (salvage) {
+    args.push('-err_detect', 'ignore_err');
+  }
+  args.push('-i', inputPath, '-map', '0', '-c', 'copy');
+  if (isHevc) {
+    args.push('-tag:v', 'hvc1');
+  }
+  const outExt = path.extname(outputPath).toLowerCase();
+  if (outExt === '.mp4' || outExt === '.mov' || outExt === '.m4v') {
+    args.push('-movflags', '+faststart');
+  }
+  args.push(outputPath);
+
+  await runProcess(ffmpegPath, args, { signal, timeoutMs });
+  return { outputPath, salvage: Boolean(salvage), isHevc };
+}
+
+function shouldGenerateProxy(videoMeta) {
+  if (!videoMeta || !videoMeta.hasVideo || !videoMeta.video) return false;
+  const codec = String(videoMeta.video.codec || '').toLowerCase();
+  const hdrFormat = String(videoMeta.video.hdrFormat || 'sdr').toLowerCase();
+  const pixFmt = String(videoMeta.video.pixFmt || '').toLowerCase();
+  const maxDim = Math.max(Number(videoMeta.video.width) || 0, Number(videoMeta.video.height) || 0);
+  const fps = Number(videoMeta.video.fps) || 0;
+
+  if (codec === 'prores') return true;
+  if (hdrFormat && hdrFormat !== 'sdr') return true;
+  if (codec === 'hevc' && (maxDim >= 3840 || fps >= 50 || /10|12/.test(pixFmt))) return true;
+  return false;
+}
+
+function pruneProxyCache(proxiesDir, maxCacheBytes = 4 * 1024 * 1024 * 1024) {
+  if (!proxiesDir || !fs.existsSync(proxiesDir)) return { removedCount: 0, totalBytes: 0 };
+  const limit = Math.max(1024 * 1024, Number(maxCacheBytes) || 4 * 1024 * 1024 * 1024);
+  let entries;
+  try {
+    entries = fs.readdirSync(proxiesDir, { withFileTypes: true });
+  } catch {
+    return { removedCount: 0, totalBytes: 0 };
+  }
+  const files = [];
+  let totalBytes = 0;
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith('.mp4')) continue;
+    const full = path.join(proxiesDir, e.name);
+    try {
+      const st = fs.statSync(full);
+      files.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+      totalBytes += st.size;
+    } catch {}
+  }
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs); // Oldest first (LRU)
+  let removedCount = 0;
+  for (const f of files) {
+    if (totalBytes <= limit) break;
+    try {
+      fs.unlinkSync(f.full);
+      totalBytes -= f.size;
+      removedCount += 1;
+    } catch {}
+  }
+  return { removedCount, totalBytes };
+}
+
+/**
+ * Generates a fast 8-bit SDR H.264 short-GOP preview proxy for ProRes / 10-bit HDR / high-spec HEVC
+ * videos so Electron <video> playback and scrubbing stay smooth while exports keep the 4K master.
+ */
+async function generateSdrProxy({
+  videoPath,
+  proxiesDir,
+  maxHeight = 720,
+  maxCacheBytes = 4 * 1024 * 1024 * 1024,
+  signal = null,
+  timeoutMs = 300000,
+}) {
+  if (!videoPath || !fs.existsSync(videoPath)) {
+    throw new Error(`找不到视频文件: ${videoPath}`);
+  }
+  fs.mkdirSync(proxiesDir, { recursive: true });
+  const stat = fs.statSync(videoPath);
+  const meta = await probeMedia(videoPath, { signal });
+  if (!meta.hasVideo) {
+    throw new Error('源文件不包含有效视频轨道，无法生成代理');
+  }
+
+  const keyStr = `${path.resolve(videoPath)}|${stat.size}|${stat.mtimeMs}|${maxHeight}`;
+  const hash = crypto.createHash('sha1').update(keyStr).digest('hex').slice(0, 16);
+  const proxyPath = path.join(proxiesDir, `proxy_${hash}.mp4`);
+
+  if (fs.existsSync(proxyPath)) {
+    try {
+      const st = fs.statSync(proxyPath);
+      if (st.size > 1024) {
+        const now = new Date();
+        try { fs.utimesSync(proxyPath, now, now); } catch {}
+        return { proxyPath, cached: true, hdrTonemapped: meta.video?.hdrFormat !== 'sdr' };
+      }
+    } catch {}
+  }
+
+  const caps = await detectFfmpegCapabilities();
+  const isHdr = Boolean(meta.video?.hdrFormat && meta.video.hdrFormat !== 'sdr');
+  const safeMaxH = Math.max(360, Math.min(1080, Math.round(Number(maxHeight) || 720)));
+  const scaleExpr = `scale=-2:'min(ih,${safeMaxH})',scale=trunc(iw/2)*2:trunc(ih/2)*2`;
+  const tmpPath = `${proxyPath}.${process.pid}.${Date.now()}.tmp.mp4`;
+
+  const runEncode = async (vfExpr) => {
+    const args = [
+      '-y', '-v', 'error',
+      '-i', videoPath,
+      '-map', '0:V:0',
+      '-vf', vfExpr,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '23',
+      '-pix_fmt', 'yuv420p',
+      '-color_primaries', 'bt709',
+      '-color_trc', 'bt709',
+      '-colorspace', 'bt709',
+      '-g', '30',
+      '-keyint_min', '15',
+      '-an',
+      '-movflags', '+faststart',
+      tmpPath,
+    ];
+    await runProcess(ffmpegPath, args, { signal, timeoutMs });
+  };
+
+  let hdrTonemapped = false;
+  try {
+    if (isHdr && caps.filters.zscale && caps.filters.tonemap) {
+      const toneVf = `${scaleExpr},zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`;
+      try {
+        await runEncode(toneVf);
+        hdrTonemapped = true;
+      } catch {
+        // Fallback when source transfer/matrix metadata is incomplete for zscale
+        await runEncode(`${scaleExpr},format=yuv420p`);
+      }
+    } else {
+      await runEncode(`${scaleExpr},format=yuv420p`);
+    }
+    fs.renameSync(tmpPath, proxyPath);
+  } finally {
+    try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+  }
+
+  pruneProxyCache(proxiesDir, maxCacheBytes);
+  return { proxyPath, cached: false, hdrTonemapped };
+}
+
 function resolveIrPath(fx, irCacheDir) {
   if (!fx || !fx.enabled || !fx.reverbPreset || fx.reverbPreset === 'none') return null;
   if (fx.reverbPreset === 'custom') {
@@ -662,6 +1025,7 @@ async function renderAlignedAudioWav({
   audioPath,
   videoDurationSec,
   offsetMs,
+  driftPpm = 0,
   trimStartSec = 0,
   trimEndSec = null,
   fx = { enabled: false },
@@ -672,6 +1036,7 @@ async function renderAlignedAudioWav({
 }) {
   fs.mkdirSync(path.dirname(outputWavPath), { recursive: true });
   const { irPath, irChannels } = await resolveIrInput(fx, irCacheDir, { signal });
+  const caps = Math.abs(Number(driftPpm) || 0) >= 0.5 ? await detectFfmpegCapabilities() : null;
   const args = ['-y', '-v', 'error', '-i', audioPath];
   let irInputIndex = null;
   if (irPath) {
@@ -695,9 +1060,16 @@ async function renderAlignedAudioWav({
 
   const filterParts = [];
   filterParts.push(...buildFxFilterSteps({ inputLabel: '0:a', irInputIndex, irChannels, fx, outputLabel: 'g_fx' }));
+  const drift = buildDriftCompSteps({
+    inputLabel: 'g_fx',
+    driftPpm,
+    useSoxr: Boolean(caps?.filters?.soxr),
+    outputLabel: 'g_drift',
+  });
+  filterParts.push(...drift.steps);
   filterParts.push(
     ...buildTimeAlignSteps({
-      inputLabel: 'g_fx',
+      inputLabel: drift.outputLabel,
       offsetMs: adjustedOffsetMs,
       targetDurationSec: clipDur,
       outputLabel: 'a_out',
@@ -717,26 +1089,67 @@ async function renderAlignedAudioWav({
   return outputWavPath;
 }
 
+function buildHardwareOrSoftwareVideoEncodeArgs({
+  encoder,
+  isHdrPreserve = false,
+  hdrFormat = 'sdr',
+}) {
+  if (isHdrPreserve) {
+    const trc = hdrFormat === 'pq' ? 'smpte2084' : 'arib-std-b67';
+    const colorArgs = [
+      '-color_primaries', 'bt2020',
+      '-color_trc', trc,
+      '-colorspace', 'bt2020nc',
+      '-tag:v', 'hvc1',
+    ];
+    if (encoder === 'hevc_nvenc') {
+      return ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-cq', '20', '-pix_fmt', 'p010le', ...colorArgs];
+    }
+    if (encoder === 'hevc_qsv') {
+      return ['-c:v', 'hevc_qsv', '-global_quality', '20', '-pix_fmt', 'p010le', ...colorArgs];
+    }
+    if (encoder === 'hevc_amf') {
+      return ['-c:v', 'hevc_amf', '-quality', 'balanced', '-pix_fmt', 'p010le', ...colorArgs];
+    }
+    return ['-c:v', 'libx265', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p10le', ...colorArgs];
+  }
+
+  if (encoder === 'h264_nvenc') {
+    return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', '18', '-pix_fmt', 'yuv420p'];
+  }
+  if (encoder === 'h264_qsv') {
+    return ['-c:v', 'h264_qsv', '-global_quality', '18', '-pix_fmt', 'yuv420p'];
+  }
+  if (encoder === 'h264_amf') {
+    return ['-c:v', 'h264_amf', '-quality', 'balanced', '-pix_fmt', 'yuv420p'];
+  }
+  return ['-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p'];
+}
+
 /**
- * Exports a native-aligned final MP4 video combining iPhone video + Studio One Pro guitar audio
- * (either raw+built-in FX or round-tripped externally mixed WAV from Studio One Pro).
+ * Exports a native-aligned final video combining iPhone video + Studio Pro / Studio One guitar audio
+ * (either raw+built-in FX or round-tripped externally mixed WAV).
  *
  * Modes:
- *  - videoMode = 'copy': 100% lossless `-c:v copy` keeping video intact from 00:00.000,
- *    with sample-accurate aligned audio (auto-transcodes if codec is incompatible with container).
- *  - videoMode = 'trim_encode': Frame-accurate H.264 high-quality encode trimmed strictly
- *    to [trimStartSec, trimEndSec] (removes dead silence before/after playing with 0ms sync drift).
+ *  - videoMode = 'copy': 100% lossless `-c:v copy` (with `-tag:v hvc1 -map_metadata 0` for HEVC,
+ *    auto-transcoding if codec is incompatible with target container).
+ *  - videoMode = 'trim_encode': Frame-accurate encode trimmed strictly to [trimStartSec, trimEndSec]
+ *    with optional HDR preservation/tonemapping, VFR->CFR normalization, and crystal drift compensation.
  */
 async function exportAlignedVideo({
   videoPath,
   audioPath,
   offsetMs,
+  driftPpm = 0,
   videoMode = 'copy',
   trimStartSec = 0,
   trimEndSec = null,
   fx = { enabled: false },
   ambientBleedPct = 0,
   audioCodec = 'aac',
+  hdrPolicy = 'auto',
+  cfrNormalize = false,
+  useHardwareEncoder = false,
   outputPath,
   irCacheDir,
   onProgress = null,
@@ -753,6 +1166,7 @@ async function exportAlignedVideo({
     throw new Error('无法确定源视频有效时长，文件可能为空或已损坏');
   }
   const { irPath, irChannels } = await resolveIrInput(fx, irCacheDir, { signal });
+  const caps = await detectFfmpegCapabilities();
 
   const isTrimEncode = videoMode === 'trim_encode';
   let startSec = 0;
@@ -765,104 +1179,192 @@ async function exportAlignedVideo({
     targetDur = validated.targetDur;
   }
 
-  const codecName = videoMeta.video?.codec || '';
+  const codecName = String(videoMeta.video?.codec || '').toLowerCase();
+  const hdrFormat = String(videoMeta.video?.hdrFormat || 'sdr').toLowerCase();
+  const isSourceHdr = hdrFormat !== 'sdr';
   const containerExt = path.extname(outputPath).toLowerCase() || '.mp4';
   const codecCompatible = isVideoCodecCompatibleWithContainer(codecName, outputPath);
   const videoTranscoded = !isTrimEncode && !codecCompatible;
-  const shouldEncodeVideo = isTrimEncode || videoTranscoded;
-  const notice = videoTranscoded
-    ? `源视频编码 ${codecName || 'unknown'} 不兼容 ${containerExt} 容器的无损直拷贝，已自动转码为 H.264 (libx264)`
-    : null;
+  const wantTonemapSdr = hdrPolicy === 'tonemap_sdr' && isSourceHdr;
+  const wantPreserveHdr = hdrPolicy === 'preserve_hdr' && isSourceHdr;
+  const shouldEncodeVideo = isTrimEncode || videoTranscoded || Boolean(cfrNormalize) || wantTonemapSdr || wantPreserveHdr;
+
+  const notices = [];
+  if (videoTranscoded) {
+    notices.push(`源视频编码 ${codecName || 'unknown'} 不兼容 ${containerExt} 容器的无损直拷贝，已自动转码为 H.264 (libx264)`);
+  }
+  if (shouldEncodeVideo && wantPreserveHdr && hdrFormat === 'dolby_vision') {
+    notices.push('Dolby Vision 8.4 重编码已保留 10-bit HLG/BT.2020 HDR 基础层（无损直通模式可保留完整 RPU 元数据）');
+  }
 
   const adjustedOffsetMs = offsetMs - startSec * 1000;
+  const useTwoStageSeek = isTrimEncode && startSec > 3.0;
+  const coarseSeekSec = useTwoStageSeek ? Math.max(0, startSec - 2.0) : (isTrimEncode && startSec > 0 ? startSec : 0);
+  const fineSeekSec = useTwoStageSeek ? startSec - coarseSeekSec : 0;
 
-  const args = ['-y', '-v', 'warning', '-stats'];
-  if (isTrimEncode && startSec > 0) {
-    args.push('-ss', startSec.toFixed(4));
-  }
-  args.push('-i', videoPath);
-  args.push('-i', audioPath);
+  const effectivePreserveHdr = shouldEncodeVideo && !videoTranscoded && isSourceHdr && (wantPreserveHdr || (hdrPolicy === 'auto' && isTrimEncode && !wantTonemapSdr && caps.encoders.libx265));
+  const effectiveTonemapSdr = shouldEncodeVideo && isSourceHdr && (wantTonemapSdr || !effectivePreserveHdr);
 
-  let irInputIndex = null;
-  if (irPath) {
-    irInputIndex = 2;
-    args.push('-i', irPath);
-  }
+  const buildCommandArgs = ({ encoderName, useToneFilter = true } = {}) => {
+    const args = ['-y', '-v', 'warning', '-stats'];
+    if (coarseSeekSec > 0) {
+      args.push('-ss', coarseSeekSec.toFixed(4));
+    }
+    args.push('-i', videoPath);
+    args.push('-i', audioPath);
 
-  const filterParts = [];
-  filterParts.push(...buildFxFilterSteps({ inputLabel: '1:a', irInputIndex, irChannels, fx, outputLabel: 'g_fx' }));
-  filterParts.push(
-    ...buildTimeAlignSteps({
+    let irInputIndex = null;
+    if (irPath) {
+      irInputIndex = 2;
+      args.push('-i', irPath);
+    }
+
+    const filterParts = [];
+    filterParts.push(...buildFxFilterSteps({ inputLabel: '1:a', irInputIndex, irChannels, fx, outputLabel: 'g_fx' }));
+    const drift = buildDriftCompSteps({
       inputLabel: 'g_fx',
-      offsetMs: adjustedOffsetMs,
-      targetDurationSec: targetDur,
-      outputLabel: 'g_aligned',
-    })
-  );
-
-  const bleed = Math.max(0, Math.min(0.5, (Number(ambientBleedPct) || 0) / 100));
-  let finalAudioLabel = 'g_aligned';
-  if (bleed > 0.005 && videoMeta.hasAudio) {
+      driftPpm,
+      useSoxr: Boolean(caps.filters.soxr),
+      outputLabel: 'g_drift',
+    });
+    filterParts.push(...drift.steps);
     filterParts.push(
-      `[0:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,atrim=0:${targetDur.toFixed(4)},asetpts=PTS-STARTPTS,volume=${bleed.toFixed(3)}[cam_amb]`
+      ...buildTimeAlignSteps({
+        inputLabel: drift.outputLabel,
+        offsetMs: adjustedOffsetMs,
+        targetDurationSec: targetDur,
+        outputLabel: 'g_aligned',
+      })
     );
-    filterParts.push(
-      `[g_aligned][cam_amb]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.96[a_mixed]`
-    );
-    finalAudioLabel = 'a_mixed';
-  }
 
-  args.push('-filter_complex', filterParts.join(';'));
-  args.push('-map', '0:V:0', '-map', `[${finalAudioLabel}]`);
-
-  if (shouldEncodeVideo) {
-    if (isTrimEncode) {
-      args.push('-t', targetDur.toFixed(4));
+    const bleed = Math.max(0, Math.min(0.5, (Number(ambientBleedPct) || 0) / 100));
+    let finalAudioLabel = 'g_aligned';
+    if (bleed > 0.005 && videoMeta.hasAudio) {
+      const camTrim = fineSeekSec > 0
+        ? `atrim=start=${fineSeekSec.toFixed(4)}:duration=${targetDur.toFixed(4)}`
+        : `atrim=0:${targetDur.toFixed(4)}`;
+      filterParts.push(
+        `[0:a]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,${camTrim},asetpts=PTS-STARTPTS,volume=${bleed.toFixed(3)}[cam_amb]`
+      );
+      filterParts.push(
+        `[g_aligned][cam_amb]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.96[a_mixed]`
+      );
+      finalAudioLabel = 'a_mixed';
     }
-    const w = Number(videoMeta.video?.width) || 0;
-    const h = Number(videoMeta.video?.height) || 0;
-    if ((w > 0 && w % 2 !== 0) || (h > 0 && h % 2 !== 0)) {
-      args.push('-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2');
-    }
-    args.push(
-      '-c:v', 'libx264',
-      '-preset', 'fast',
-      '-crf', '16',
-      '-pix_fmt', 'yuv420p'
-    );
-  } else {
-    args.push('-c:v', 'copy');
-  }
 
-  if (audioCodec === 'flac' || audioCodec === 'pcm') {
-    // MP4 supports ALAC or PCM inside MOV; keep AAC 320k for universal MP4 or PCM if .mov
-    const ext = path.extname(outputPath).toLowerCase();
-    if (ext === '.mov') {
-      args.push('-c:a', 'pcm_s24le', '-ar', '48000');
+    let videoMapSpec = '0:V:0';
+    if (shouldEncodeVideo) {
+      const vSteps = [];
+      if (fineSeekSec > 0) {
+        vSteps.push(`trim=start=${fineSeekSec.toFixed(4)}:duration=${targetDur.toFixed(4)}`, 'setpts=PTS-STARTPTS');
+      }
+      const w = Number(videoMeta.video?.width) || 0;
+      const h = Number(videoMeta.video?.height) || 0;
+      if ((w > 0 && w % 2 !== 0) || (h > 0 && h % 2 !== 0)) {
+        vSteps.push('scale=trunc(iw/2)*2:trunc(ih/2)*2');
+      }
+      if (effectiveTonemapSdr) {
+        if (useToneFilter && caps.filters.zscale && caps.filters.tonemap) {
+          vSteps.push(
+            'zscale=t=linear:npl=100',
+            'format=gbrpf32le',
+            'zscale=p=bt709',
+            'tonemap=tonemap=hable:desat=0',
+            'zscale=t=bt709:m=bt709:r=tv',
+            'format=yuv420p'
+          );
+        } else {
+          vSteps.push('format=yuv420p');
+        }
+      }
+      if (vSteps.length > 0) {
+        filterParts.push(`[0:V:0]${vSteps.join(',')}[v_out]`);
+        videoMapSpec = '[v_out]';
+      }
+    }
+
+    args.push('-filter_complex', filterParts.join(';'));
+    args.push('-map', videoMapSpec, '-map', `[${finalAudioLabel}]`);
+
+    if (shouldEncodeVideo) {
+      if (isTrimEncode && fineSeekSec <= 0) {
+        args.push('-t', targetDur.toFixed(4));
+      }
+      if (cfrNormalize) {
+        const stdFps = nearestStandardFps(videoMeta.video?.avgFps || videoMeta.video?.fps || 30);
+        args.push('-fps_mode', 'cfr', '-r', String(stdFps));
+      }
+      const encArgs = buildHardwareOrSoftwareVideoEncodeArgs({
+        encoder: encoderName,
+        isHdrPreserve: effectivePreserveHdr,
+        hdrFormat,
+      });
+      args.push(...encArgs);
+      if (effectiveTonemapSdr) {
+        args.push('-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709');
+      }
+    } else {
+      args.push('-c:v', 'copy');
+      if (codecName === 'hevc') {
+        args.push('-tag:v', 'hvc1');
+      }
+      args.push('-map_metadata', '0');
+    }
+
+    if (audioCodec === 'flac' || audioCodec === 'pcm') {
+      const ext = path.extname(outputPath).toLowerCase();
+      if (ext === '.mov') {
+        args.push('-c:a', 'pcm_s24le', '-ar', '48000');
+      } else {
+        args.push('-c:a', 'aac', '-b:a', '320k', '-ar', '48000');
+      }
     } else {
       args.push('-c:a', 'aac', '-b:a', '320k', '-ar', '48000');
     }
-  } else {
-    args.push('-c:a', 'aac', '-b:a', '320k', '-ar', '48000');
+
+    args.push('-movflags', '+faststart', outputPath);
+    return args;
+  };
+
+  const preferredEncoder = effectivePreserveHdr
+    ? (useHardwareEncoder && caps.hevcHw ? caps.hevcHw : 'libx265')
+    : (useHardwareEncoder && caps.h264Hw ? caps.h264Hw : 'libx264');
+  const softwareFallbackEncoder = effectivePreserveHdr ? 'libx265' : 'libx264';
+
+  const progressCb = (sec) => {
+    if (onProgress && targetDur > 0) {
+      onProgress(Math.min(100, Math.round((sec / targetDur) * 100)));
+    }
+  };
+
+  let usedEncoder = shouldEncodeVideo ? preferredEncoder : 'copy';
+  try {
+    await runProcess(ffmpegPath, buildCommandArgs({ encoderName: preferredEncoder, useToneFilter: true }), {
+      signal,
+      timeoutMs,
+      onProgress: progressCb,
+    });
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    if (shouldEncodeVideo && (preferredEncoder !== softwareFallbackEncoder || effectiveTonemapSdr)) {
+      usedEncoder = softwareFallbackEncoder;
+      await runProcess(
+        ffmpegPath,
+        buildCommandArgs({ encoderName: softwareFallbackEncoder, useToneFilter: false }),
+        { signal, timeoutMs, onProgress: progressCb }
+      );
+    } else {
+      throw err;
+    }
   }
-
-  args.push('-movflags', '+faststart', outputPath);
-
-  await runProcess(ffmpegPath, args, {
-    signal,
-    timeoutMs,
-    onProgress: (sec) => {
-      if (onProgress && targetDur > 0) {
-        onProgress(Math.min(100, Math.round((sec / targetDur) * 100)));
-      }
-    },
-  });
 
   const actualVideoMode = isTrimEncode
     ? 'trim_encode'
     : videoTranscoded
       ? 'transcode_fallback'
-      : 'copy';
+      : shouldEncodeVideo
+        ? 'reencode'
+        : 'copy';
 
   return {
     outputPath,
@@ -870,14 +1372,19 @@ async function exportAlignedVideo({
     videoMode: actualVideoMode,
     requestedVideoMode: videoMode,
     videoTranscoded,
-    notice,
+    videoEncoder: usedEncoder,
+    hdrFormat,
+    hdrPolicy,
+    cfrNormalized: Boolean(cfrNormalize && shouldEncodeVideo),
+    driftPpmApplied: Math.abs(Number(driftPpm) || 0) >= 0.5 ? Number(driftPpm) : 0,
+    notice: notices.length > 0 ? notices.join('；') : null,
     effectiveOffsetMs: Number(adjustedOffsetMs.toFixed(2)),
   };
 }
 
 /**
  * Exports a Studio One Pro / NLE Native-Aligned Stems Bundle:
- *   1. `<name>_aligned_video.mp4` (lossless or H.264 fallback video starting at 00:00.000)
+ *   1. `<name>_aligned_video.mp4` (or `.mov` when `preserveProResMov: true` with ProRes source)
  *   2. `<name>_aligned_guitar.wav` (48kHz 24-bit WAV sample-accurately aligned to video 00:00.000)
  *   3. `sync_manifest.json` (metadata for zero-realign round-trip back into Camera2StudioRecording)
  */
@@ -885,9 +1392,12 @@ async function exportAlignedStemsBundle({
   videoPath,
   audioPath,
   offsetMs,
+  driftPpm = 0,
   trimMode = 'copy',
   trimStartSec = 0,
   trimEndSec = null,
+  cfrNormalize = false,
+  preserveProResMov = false,
   fx = { enabled: false },
   bundleDir,
   baseName = 'Take',
@@ -916,16 +1426,18 @@ async function exportAlignedStemsBundle({
     clipDur = validated.targetDur;
   }
 
-  const alignedVideoPath = path.join(bundleDir, `${safeBase}_aligned_video.mp4`);
+  const codecName = String(videoMeta.video?.codec || '').toLowerCase();
+  const useMovExt = Boolean(preserveProResMov && codecName === 'prores' && !isTrim && !cfrNormalize);
+  const videoExt = useMovExt ? '.mov' : '.mp4';
+  const alignedVideoPath = path.join(bundleDir, `${safeBase}_aligned_video${videoExt}`);
   const alignedWavPath = path.join(bundleDir, `${safeBase}_aligned_guitar.wav`);
   const manifestPath = path.join(bundleDir, 'sync_manifest.json');
 
-  const codecName = videoMeta.video?.codec || '';
   const codecCompatible = isVideoCodecCompatibleWithContainer(codecName, alignedVideoPath);
   const videoTranscoded = !isTrim && !codecCompatible;
-  const shouldEncodeVideo = isTrim || videoTranscoded;
+  const shouldEncodeVideo = isTrim || videoTranscoded || Boolean(cfrNormalize);
   const notice = videoTranscoded
-    ? `源视频编码 ${codecName || 'unknown'} 不兼容 .mp4 容器的无损直拷贝，分轨视频已自动转码为 H.264 (libx264)`
+    ? `源视频编码 ${codecName || 'unknown'} 不兼容 ${videoExt} 容器的无损直拷贝，分轨视频已自动转码为 H.264 (libx264)`
     : null;
 
   // 1. Export aligned video track (starting cleanly at 00:00.000)
@@ -934,6 +1446,10 @@ async function exportAlignedStemsBundle({
   vArgs.push('-i', videoPath, '-map', '0:V:0');
   if (shouldEncodeVideo) {
     if (isTrim) vArgs.push('-t', clipDur.toFixed(4));
+    if (cfrNormalize) {
+      const stdFps = nearestStandardFps(videoMeta.video?.avgFps || videoMeta.video?.fps || 30);
+      vArgs.push('-fps_mode', 'cfr', '-r', String(stdFps));
+    }
     const w = Number(videoMeta.video?.width) || 0;
     const h = Number(videoMeta.video?.height) || 0;
     if ((w > 0 && w % 2 !== 0) || (h > 0 && h % 2 !== 0)) {
@@ -942,6 +1458,10 @@ async function exportAlignedStemsBundle({
     vArgs.push('-c:v', 'libx264', '-preset', 'fast', '-crf', '16', '-pix_fmt', 'yuv420p', '-an');
   } else {
     vArgs.push('-c:v', 'copy', '-an');
+    if (codecName === 'hevc') {
+      vArgs.push('-tag:v', 'hvc1');
+    }
+    vArgs.push('-map_metadata', '0');
   }
   vArgs.push('-movflags', '+faststart', alignedVideoPath);
   await runProcess(ffmpegPath, vArgs, { signal, timeoutMs });
@@ -951,6 +1471,7 @@ async function exportAlignedStemsBundle({
     audioPath,
     videoDurationSec: videoMeta.durationSec,
     offsetMs,
+    driftPpm,
     trimStartSec: startSec,
     trimEndSec: endSec,
     fx,
@@ -970,13 +1491,15 @@ async function exportAlignedStemsBundle({
     alignedWavPath,
     lockedOffsetMs: bakedOffsetMs,
     bakedOffsetMs,
+    driftPpm: Number(Number(driftPpm || 0).toFixed(3)),
     trimMode,
     trimStartSec: Number(startSec.toFixed(4)),
     trimEndSec: Number(endSec.toFixed(4)),
     alignedDurationSec: Number(clipDur.toFixed(4)),
     videoTranscoded,
+    cfrNormalized: Boolean(cfrNormalize && shouldEncodeVideo),
     notice,
-    note: 'aligned_video.mp4 与 aligned_guitar.wav 已严格从 00:00.000 原生对齐。将 aligned_guitar.wav 拖入 Studio Pro / Studio One Pro 添加混响/EQ 并导出等长或带混响尾音的 WAV 后，直接回填到 Camera2StudioRecording 即可零对轨无损合成。',
+    note: 'aligned_video 与 aligned_guitar.wav 已严格从 00:00.000 原生对齐。将 aligned_guitar.wav 拖入 Studio Pro / Studio One Pro 添加混响/EQ 并导出等长或带混响尾音的 WAV 后，直接回填到 Camera2StudioRecording 即可零对轨无损合成。',
   };
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
 
@@ -993,6 +1516,7 @@ async function exportAlignedStemsBundle({
     trimStartSec: manifest.trimStartSec,
     trimEndSec: manifest.trimEndSec,
     videoTranscoded,
+    cfrNormalized: manifest.cfrNormalized,
     notice,
   };
 }
@@ -1003,10 +1527,18 @@ module.exports = {
   killAllActiveProcesses,
   isVideoCodecCompatibleWithContainer,
   validateTrimRange,
+  nearestStandardFps,
+  detectFfmpegCapabilities,
   runProcess,
   probeMedia,
   extractMonoPcm,
   buildFxFilterSteps,
+  buildDriftCompSteps,
+  buildTimeAlignSteps,
+  remuxStreamRecording,
+  shouldGenerateProxy,
+  pruneProxyCache,
+  generateSdrProxy,
   renderAlignedAudioWav,
   exportAlignedVideo,
   exportAlignedStemsBundle,

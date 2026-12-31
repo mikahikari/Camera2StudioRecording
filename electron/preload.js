@@ -41,7 +41,21 @@ contextBridge.exposeInMainWorld('toneSyncApi', {
 
   startSyncedRecording: () => ipcRenderer.invoke('tonesync:start-recording'),
   stopSyncedRecording: () => ipcRenderer.invoke('tonesync:stop-recording'),
+  toggleSyncedRecording: () => ipcRenderer.invoke('tonesync:toggle-recording'),
+  discardAndRestartRecording: (uploadId) => ipcRenderer.invoke('tonesync:discard-restart-recording', uploadId),
   refreshStudioOne: () => ipcRenderer.invoke('tonesync:refresh-studio-one'),
+
+  listMidiPorts: () => ipcRenderer.invoke('tonesync:list-midi-ports'),
+  listDeviceTokens: () => ipcRenderer.invoke('tonesync:list-device-tokens'),
+  createDeviceToken: (opts) => ipcRenderer.invoke('tonesync:create-device-token', opts),
+  revokeDeviceToken: (tokenId) => ipcRenderer.invoke('tonesync:revoke-device-token', tokenId),
+  rotateLanPairingToken: () => ipcRenderer.invoke('tonesync:rotate-lan-token'),
+  resetLocalCa: () => ipcRenderer.invoke('tonesync:reset-local-ca'),
+  generateProxy: (takeId) => ipcRenderer.invoke('tonesync:generate-proxy', takeId),
+  selectCandidateAudio: (takeId, candidatePath) =>
+    ipcRenderer.invoke('tonesync:select-candidate-audio', takeId, candidatePath),
+  importMediaBatch: (filePaths) => ipcRenderer.invoke('tonesync:import-media-batch', filePaths),
+  probeExternalCamera: () => ipcRenderer.invoke('tonesync:probe-external-camera'),
 
   exportAlignedStems: (takeId, options) => ipcRenderer.invoke('tonesync:export-stems', takeId, options),
   exportFinalVideo: (takeId, options) => ipcRenderer.invoke('tonesync:export-video', takeId, options),

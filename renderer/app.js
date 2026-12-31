@@ -61,7 +61,19 @@ export function createApiBridge(win = typeof window !== 'undefined' ? window : g
     updateTrim: (takeId, trimPatch) => post('/api/update-trim', { takeId, trimPatch }),
     startSyncedRecording: () => post('/api/start-recording'),
     stopSyncedRecording: () => post('/api/stop-recording'),
+    toggleSyncedRecording: () => post('/api/toggle-recording'),
+    discardAndRestartRecording: (uploadId) => post('/api/discard-restart-recording', { uploadId }),
     refreshStudioOne: () => post('/api/refresh-studio-one'),
+    listMidiPorts: () => post('/api/list-midi-ports'),
+    listDeviceTokens: () => post('/api/list-device-tokens'),
+    createDeviceToken: (opts) => post('/api/create-device-token', opts || {}),
+    revokeDeviceToken: (tokenId) => post('/api/revoke-device-token', { tokenId }),
+    rotateLanPairingToken: () => post('/api/rotate-lan-token'),
+    resetLocalCa: () => post('/api/reset-local-ca'),
+    generateProxy: (takeId) => post('/api/generate-proxy', { takeId }),
+    selectCandidateAudio: (takeId, candidatePath) => post('/api/select-candidate-audio', { takeId, candidatePath }),
+    importMediaBatch: (filePaths) => post('/api/import-media-batch', { filePaths }),
+    probeExternalCamera: () => post('/api/probe-external-camera'),
     exportAlignedStems: (takeId, options) => post('/api/export-stems', { takeId, options }),
     exportFinalVideo: (takeId, options) => post('/api/export-video', { takeId, options }),
     onEvent: () => () => {},
@@ -225,20 +237,51 @@ export function initApp(deps = {}) {
   }
 
   function getEffectiveAudio(take) {
-    if (!take) return { path: null, offsetMs: 0, usingProcessed: false, versionKey: null };
+    if (!take) return { path: null, offsetMs: 0, driftPpm: 0, usingProcessed: false, versionKey: null };
     const nudge = Number(take.alignment?.manualNudgeMs) || 0;
     const postNudge = Number(take.alignment?.postAlignNudgeMs) || 0;
     const base = Number(take.alignment?.offsetMs) || 0;
+    const driftPpm = take.alignment?.driftCompEnabled ? (Number(take.alignment?.driftPpm) || 0) : 0;
     if (take.activeAudioSource === 'processed_pre_aligned' && take.processedAudioPath) {
       const ver = take.processedAudioMeta?.mtimeMs ?? take.updatedAt ?? null;
-      return { path: take.processedAudioPath, offsetMs: postNudge, usingProcessed: true, versionKey: ver };
+      return { path: take.processedAudioPath, offsetMs: postNudge, driftPpm: 0, usingProcessed: true, versionKey: ver };
     }
     if (take.activeAudioSource === 'processed_apply_offset' && take.processedAudioPath) {
       const ver = take.processedAudioMeta?.mtimeMs ?? take.updatedAt ?? null;
-      return { path: take.processedAudioPath, offsetMs: base + nudge, usingProcessed: true, versionKey: ver };
+      return { path: take.processedAudioPath, offsetMs: base + nudge, driftPpm, usingProcessed: true, versionKey: ver };
     }
     const ver = take.rawAudioMeta?.mtimeMs ?? take.updatedAt ?? null;
-    return { path: take.rawAudioPath, offsetMs: base + nudge, usingProcessed: false, versionKey: ver };
+    return { path: take.rawAudioPath, offsetMs: base + nudge, driftPpm, usingProcessed: false, versionKey: ver };
+  }
+
+  function playDesktopSyncChirp({ freqStartHz = 300, freqEndHz = 3600, durationMs = 60 } = {}) {
+    try {
+      const AudioCtx = win.AudioContext || win.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = audioEngine.ctx || new AudioCtx();
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        ctx.resume().catch(() => {});
+      }
+      const now = ctx.currentTime;
+      const endAt = now + Math.max(0.02, durationMs / 1000);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freqStartHz, now);
+      if (typeof osc.frequency.exponentialRampToValueAtTime === 'function') {
+        osc.frequency.exponentialRampToValueAtTime(freqEndHz, endAt);
+      }
+      gain.gain.setValueAtTime(0.35, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, endAt);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); } catch {}
+        try { gain.disconnect(); } catch {}
+      };
+      osc.start(now);
+      osc.stop(endAt);
+    } catch {}
   }
 
   function getDesiredAudioSpec(take) {
@@ -290,8 +333,20 @@ export function initApp(deps = {}) {
     const recBtn = $('btnRecordSync');
     recBtn.disabled = recordActionPending;
     recBtn.classList.toggle('recording', Boolean(state.isRecording));
+    const phase = state.recordingState?.phase || (state.isRecording ? 'recording' : 'idle');
     if (!recordActionPending) {
-      recBtn.textContent = state.isRecording ? '停止联动录音' : '联动录音';
+      if (state.isRecording && phase === 'countdown') {
+        recBtn.textContent = '取消倒计时';
+      } else {
+        recBtn.textContent = state.isRecording ? '停止联动录音' : '联动录音';
+      }
+    }
+
+    const consistency = state.songDirConsistency;
+    if ($('songDirWarnBanner') && $('txtSongDirWarn')) {
+      const mismatch = Boolean(consistency && consistency.consistent === false && consistency.message);
+      $('songDirWarnBanner').classList.toggle('hidden', !mismatch);
+      if (mismatch) $('txtSongDirWarn').textContent = consistency.message;
     }
   }
 
@@ -367,20 +422,27 @@ export function initApp(deps = {}) {
     audioEngine.setMediaAuth(state.mediaBaseUrl, state.mediaToken);
 
     if (take.videoPath) {
-      const nextVideoUrl = mediaUrl(take.videoPath);
-      if (videoEl.dataset.loadedPath !== take.videoPath) {
+      const useProxy = Boolean(take.proxyVideoPath && take.proxyStatus === 'ready');
+      const playbackPath = useProxy ? take.proxyVideoPath : take.videoPath;
+      const nextVideoUrl = mediaUrl(playbackPath);
+      if (videoEl.dataset.loadedPath !== playbackPath) {
         audioEngine.pause();
         videoEl.src = nextVideoUrl;
-        videoEl.dataset.loadedPath = take.videoPath;
+        videoEl.dataset.loadedPath = playbackPath;
         $('btnPlayToggle').textContent = '播放';
       }
+      if ($('proxyBadge')) $('proxyBadge').classList.toggle('hidden', !useProxy);
       $('videoEmpty').classList.add('hidden');
     } else {
+      if ($('proxyBadge')) $('proxyBadge').classList.add('hidden');
       stopAndClearVideo();
     }
 
     const eff = getEffectiveAudio(take);
     audioEngine.setOffsetMs(eff.offsetMs);
+    if (typeof audioEngine.setDriftPpm === 'function') {
+      audioEngine.setDriftPpm(eff.driftPpm || 0);
+    }
     waveformDeck.setOffsetMs(eff.offsetMs);
 
     const fxToApply = eff.usingProcessed ? { enabled: false } : take.fx;
@@ -476,7 +538,33 @@ export function initApp(deps = {}) {
       $('lblAudioInfo').textContent = '未导入';
     }
 
-    // 4. Studio One Capture Settings
+    // Multi-track candidate switcher (Issue #22)
+    if ($('candidateAudioRow') && $('selCandidateAudio')) {
+      const cands = Array.isArray(take.candidateRawAudioPaths) ? take.candidateRawAudioPaths : [];
+      $('candidateAudioRow').classList.toggle('hidden', cands.length === 0);
+      if (cands.length > 0) {
+        const entries = [
+          { value: '__current__', label: `当前：${(take.rawAudioPath || '').split(/[\\/]/).pop()}` },
+          ...cands.map((p) => ({ value: p, label: `切换至：${p.split(/[\\/]/).pop()}` })),
+        ];
+        syncSelectOptions($('selCandidateAudio'), entries, '__current__');
+      }
+    }
+
+    // Crystal drift info & toggle (Issue #23)
+    if ($('driftInfoRow') && $('lblDriftInfo') && $('chkDriftComp')) {
+      const ppm = Number(take.alignment?.driftPpm) || 0;
+      const showDrift = Math.abs(ppm) >= 0.5 || Boolean(take.alignment?.driftCompEnabled);
+      $('driftInfoRow').classList.toggle('hidden', !showDrift);
+      if (showDrift) {
+        const totalMs = Number(take.alignment?.totalDriftMs) || 0;
+        const r2 = take.alignment?.driftR2;
+        $('lblDriftInfo').textContent = `${ppm >= 0 ? '+' : ''}${ppm.toFixed(1)} ppm (${totalMs >= 0 ? '+' : ''}${totalMs.toFixed(1)} ms${r2 != null ? `, R²=${r2}` : ''})`;
+        $('chkDriftComp').checked = Boolean(take.alignment?.driftCompEnabled);
+      }
+    }
+
+    // 4. Studio One Capture & DAW Control Settings
     $('inpSongDir').value = settings.studioOneSongDir || '';
     const hotkeyEntries = Object.entries(state.hotkeys || {}).map(([id, info]) => ({
       value: id,
@@ -486,6 +574,28 @@ export function initApp(deps = {}) {
     syncSelectOptions($('selStopHotkey'), hotkeyEntries, settings.stopHotkey);
     $('selCountdown').value = String(settings.countdownSec ?? 3);
     $('chkSyncBeep').checked = Boolean(settings.syncBeepEnabled);
+
+    if ($('selDawControlMode')) {
+      $('selDawControlMode').value = settings.dawControlMode || 'auto';
+    }
+    if ($('txtMcuLedStatus')) {
+      const dc = state.dawControl || {};
+      if (dc.midiOutConnected) {
+        const ledTxt = dc.ledState?.recordLed ? '● REC' : dc.ledState?.playLed ? '▶ PLAY' : '■ STOP';
+        $('txtMcuLedStatus').textContent = `MCU 已连接${dc.midiInConnected ? ` (${ledTxt})` : ''}`;
+      } else {
+        $('txtMcuLedStatus').textContent = dc.platformSupported === false ? '仅 Windows 支持 WinMM MIDI' : '未连接（将使用快捷键）';
+      }
+    }
+    if ($('spaceHotkeyWarn')) {
+      const showSpaceWarn =
+        settings.stopHotkey === 'space' &&
+        !(state.dawControl?.activeTransport === 'mcu_midi' && state.dawControl?.midiOutConnected);
+      $('spaceHotkeyWarn').classList.toggle('hidden', !showSpaceWarn);
+    }
+    if ($('inpVideoWatchDir')) {
+      $('inpVideoWatchDir').value = settings.videoImportWatchDir || '';
+    }
 
     // Recent Studio One audio list
     const recentEl = $('recentAudioList');
@@ -511,17 +621,76 @@ export function initApp(deps = {}) {
       }
     }
 
-    // 5. QR Pairing & LAN interfaces
+    // 5. QR Pairing, LAN interfaces, mDNS, Root CA, Device Tokens & External Camera
     syncSelectOptions(
       $('selLanIp'),
       (state.lan?.interfaces || []).map((nic) => ({
         value: nic.address,
-        label: `${nic.address} (${nic.name})`,
+        label: `${nic.address} (${nic.name}${nic.isVirtual ? ' · 虚拟' : ''})`,
       })),
       state.lan?.ip
     );
     $('qrBox').innerHTML = qrMode === 'https' ? state.lan?.qrHttpsSvg || '' : state.lan?.qrHttpSvg || '';
     $('txtQrUrl').textContent = qrMode === 'https' ? state.lan?.httpsUrl || '' : state.lan?.httpUrl || '';
+
+    if ($('portFallbackWarn')) {
+      $('portFallbackWarn').classList.toggle('hidden', !state.lan?.portFallback);
+    }
+    if ($('txtMdnsUrl')) {
+      const mdnsHost = state.lan?.mdnsHostname;
+      $('txtMdnsUrl').textContent = mdnsHost
+        ? `固定域名：http://${mdnsHost}:${state.lan?.httpPort}${state.lan?.mdnsActive ? ' (mDNS 已广播)' : ''}`
+        : '';
+    }
+    if ($('txtCaFingerprint')) {
+      $('txtCaFingerprint').textContent = state.lan?.caFingerprintSha256
+        ? `SHA-256: ${state.lan.caFingerprintSha256}`
+        : 'SHA-256: 未初始化';
+    }
+    if ($('txtApiBaseUrl')) {
+      $('txtApiBaseUrl').textContent = state.lan?.httpBaseUrl || '-';
+    }
+    if ($('deviceTokenList')) {
+      const listEl = $('deviceTokenList');
+      listEl.innerHTML = '';
+      const toks = Array.isArray(state.deviceTokens) ? state.deviceTokens : [];
+      if (toks.length === 0) {
+        listEl.innerHTML = '<div class="hint-text">尚未签发设备 API Token。</div>';
+      } else {
+        for (const t of toks) {
+          const row = doc.createElement('div');
+          row.className = 'recent-item';
+          row.innerHTML = `<span class="recent-item-name">${escapeHtml(t.name)} (${escapeHtml(t.prefix)}… · ${escapeHtml((t.scopes || []).join(','))})</span>`;
+          const revBtn = doc.createElement('button');
+          revBtn.type = 'button';
+          revBtn.className = 'btn-link';
+          revBtn.textContent = '吊销';
+          revBtn.onclick = async () => {
+            try {
+              const next = await api.revokeDeviceToken(t.id);
+              renderAll(next);
+              showToast(`已吊销设备 Token：${t.name}`);
+            } catch (err) {
+              showToast(err.message, 'err');
+            }
+          };
+          row.appendChild(revBtn);
+          listEl.appendChild(row);
+        }
+      }
+    }
+    if ($('selExtCamType')) {
+      const extType = settings.externalCameraType || 'none';
+      $('selExtCamType').value = extType;
+      if ($('extCamBmdRow')) $('extCamBmdRow').classList.toggle('hidden', extType !== 'blackmagic_rest');
+      if ($('extCamWebhookRows')) $('extCamWebhookRows').classList.toggle('hidden', extType !== 'webhook');
+      setInputValueSafely($('inpExtCamHost'), settings.externalCameraHost || '', shouldForceInputs);
+      setInputValueSafely($('inpExtCamStartUrl'), settings.externalCameraStartUrl || '', shouldForceInputs);
+      setInputValueSafely($('inpExtCamStopUrl'), settings.externalCameraStopUrl || '', shouldForceInputs);
+      if ($('txtExtCamStatus') && state.externalCamera?.message) {
+        $('txtExtCamStatus').textContent = state.externalCamera.message;
+      }
+    }
 
     // 6. Audio FX Panel
     const fx = take.fx || {};
@@ -569,6 +738,9 @@ export function initApp(deps = {}) {
     // 7. Export & Studio One Round-Trip Panel
     $('inpRoundTripDir').value = settings.roundTripWatchDir || '';
     $('inpExportDir').value = settings.exportDir || '';
+    if ($('selHdrPolicy')) $('selHdrPolicy').value = settings.hdrExportPolicy || 'auto';
+    if ($('chkCfrNormalize')) $('chkCfrNormalize').checked = Boolean(settings.cfrNormalizeExport);
+    if ($('chkUseHwEncoder')) $('chkUseHwEncoder').checked = settings.useHardwareEncoder !== false;
     syncTrimInputs(take, shouldForceInputs);
 
     if (take.stemsBundle?.alignedWavPath) {
@@ -859,13 +1031,38 @@ export function initApp(deps = {}) {
     const importedLabels = [];
     const errorMessages = [];
 
+    const resolvedFiles = [];
     for (const file of files) {
       const p = resolveDroppedFilePath(file, api);
       if (!p) {
         errorMessages.push(`无法解析拖入文件路径：${file?.name || '未知文件'}（请点击导入按钮选择）`);
         continue;
       }
-      const ext = getFileExtension(p);
+      resolvedFiles.push({ file, path: p, ext: getFileExtension(p) });
+    }
+
+    const vidCount = resolvedFiles.filter((f) => VIDEO_EXTENSIONS.has(f.ext)).length;
+    const audCount = resolvedFiles.filter((f) => AUDIO_EXTENSIONS.has(f.ext)).length;
+
+    // Preserve C10: 1 video + 1 audio (or single file) uses direct attachVideo/attachRawAudio;
+    // multi-video / multi-audio batch drops use importMediaBatch for 3-tier automatic pairing!
+    if ((vidCount > 1 || audCount > 1) && typeof api.importMediaBatch === 'function') {
+      try {
+        const batchRes = await api.importMediaBatch(resolvedFiles.map((f) => f.path));
+        if (batchRes?.snapshot) {
+          renderAll(batchRes.snapshot, { reloadMedia: true });
+        }
+        const summary = `批量导入完成：视频 ${batchRes?.importedVideos?.length || 0} 条、音频 ${batchRes?.importedAudios?.length || 0} 条，自动配对 ${batchRes?.pairedCount || 0} 组`;
+        const allErrs = [...errorMessages, ...(batchRes?.errors || [])];
+        showToast(allErrs.length > 0 ? `${summary}；部分失败：${allErrs.join('；')}` : summary, allErrs.length > 0 ? 'err' : 'ok');
+      } catch (err) {
+        showToast(`批量导入失败：${err.message}`, 'err');
+      }
+      return;
+    }
+
+    for (const item of resolvedFiles) {
+      const { file, path: p, ext } = item;
       try {
         if (VIDEO_EXTENSIONS.has(ext)) {
           latestSnap = await api.attachVideo(p, targetTakeId);
@@ -928,6 +1125,18 @@ export function initApp(deps = {}) {
   videoEl.addEventListener('ended', () => {
     audioEngine.pause();
     $('btnPlayToggle').textContent = '播放';
+  });
+  videoEl.addEventListener('error', async () => {
+    const take = state?.activeTake;
+    if (!take || !take.videoPath || take.proxyStatus === 'ready' || take.proxyStatus === 'generating') return;
+    if (typeof api.generateProxy !== 'function') return;
+    try {
+      showToast('原片解码受限，正在后台生成 8-bit SDR 预览代理（导出仍使用原片）...', 'ok');
+      const next = await api.generateProxy(take.id);
+      if (!destroyed && next) renderAll(next, { reloadMedia: true });
+    } catch (err) {
+      showToast(`生成预览代理失败：${err.message}`, 'err');
+    }
   });
 
   const onKeyDown = (e) => {
@@ -1101,6 +1310,221 @@ export function initApp(deps = {}) {
       showToast(err.message, 'err');
     }
   };
+
+  // v0.0.4 Additional Controls (null-guarded for C10)
+  if ($('btnNgRestart')) {
+    $('btnNgRestart').onclick = async () => {
+      if (typeof api.discardAndRestartRecording !== 'function') return;
+      try {
+        await api.discardAndRestartRecording(null);
+        showToast('已作废上一条 NG 片段，正在准备重录...');
+      } catch (err) {
+        showToast(`NG 重录失败：${err.message}`, 'err');
+      }
+    };
+  }
+  if ($('btnFixSongDir')) {
+    $('btnFixSongDir').onclick = () => $('btnPickSongDir').onclick();
+  }
+  if ($('btnSwitchNumpad0')) {
+    $('btnSwitchNumpad0').onclick = async () => {
+      try {
+        renderAll(await api.updateSettings({ stopHotkey: 'numpad_0' }));
+        showToast('已将停止快捷键切换为「小键盘 0 (确定性停止)」');
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    };
+  }
+  if ($('selDawControlMode')) {
+    $('selDawControlMode').onchange = async (e) => {
+      try {
+        renderAll(await api.updateSettings({ dawControlMode: e.target.value }));
+      } catch (err) {
+        showToast(err.message, 'err');
+      }
+    };
+  }
+  async function refreshMidiPortsUi() {
+    if (typeof api.listMidiPorts !== 'function') return;
+    try {
+      const res = await api.listMidiPorts();
+      if ($('selMidiOutPort')) {
+        syncSelectOptions(
+          $('selMidiOutPort'),
+          [{ value: '', label: '未选择' }, ...(res.outputs || []).map((n) => ({ value: n, label: n }))],
+          state?.settings?.dawMidiOutPort || ''
+        );
+      }
+      if ($('selMidiInPort')) {
+        syncSelectOptions(
+          $('selMidiInPort'),
+          [{ value: '', label: '未选择' }, ...(res.inputs || []).map((n) => ({ value: n, label: n }))],
+          state?.settings?.dawMidiInPort || ''
+        );
+      }
+      showToast(res.platformSupported ? `已刷新 MIDI 端口（输出 ${res.outputs?.length || 0} / 输入 ${res.inputs?.length || 0}）` : 'WinMM MIDI 仅在 Windows 可用');
+    } catch (err) {
+      showToast(`刷新 MIDI 端口失败：${err.message}`, 'err');
+    }
+  }
+  if ($('btnRefreshMidiPorts')) $('btnRefreshMidiPorts').onclick = refreshMidiPortsUi;
+  if ($('selMidiOutPort')) {
+    $('selMidiOutPort').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ dawMidiOutPort: e.target.value })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('selMidiInPort')) {
+    $('selMidiInPort').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ dawMidiInPort: e.target.value })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnPickVideoWatchDir')) {
+    $('btnPickVideoWatchDir').onclick = async () => {
+      try {
+        const dir = await api.pickDirectory('选择本地视频导入热目录');
+        if (!dir) return;
+        renderAll(await api.updateSettings({ videoImportWatchDir: dir }));
+        showToast('已开始监听视频热目录');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnClearVideoWatchDir')) {
+    $('btnClearVideoWatchDir').onclick = async () => {
+      try {
+        renderAll(await api.updateSettings({ videoImportWatchDir: '' }));
+        showToast('已关闭视频热目录监听');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnRotateLanToken')) {
+    $('btnRotateLanToken').onclick = async () => {
+      if (typeof api.rotateLanPairingToken !== 'function') return;
+      try {
+        renderAll(await api.rotateLanPairingToken());
+        showToast('已重置配对码并断开所有旧手机连接，请重新扫码');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnResetLocalCa')) {
+    $('btnResetLocalCa').onclick = async () => {
+      if (typeof api.resetLocalCa !== 'function') return;
+      try {
+        const res = await api.resetLocalCa();
+        if (res?.snapshot) renderAll(res.snapshot);
+        showToast('已重新签发本机 Root CA 与 HTTPS 叶子证书');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnCopyApiBase')) {
+    $('btnCopyApiBase').onclick = async () => {
+      const url = state?.lan?.httpBaseUrl || '';
+      if (!url) return;
+      try {
+        if (win.navigator?.clipboard?.writeText) await win.navigator.clipboard.writeText(url);
+        showToast(`已复制接口地址：${url}`);
+      } catch {
+        showToast(url);
+      }
+    };
+  }
+  if ($('btnCreateDeviceToken')) {
+    $('btnCreateDeviceToken').onclick = async () => {
+      if (typeof api.createDeviceToken !== 'function') return;
+      const name = $('inpDeviceTokenName')?.value?.trim() || 'iOS Shortcut';
+      const scopeChoice = $('selDeviceTokenScope')?.value || 'all';
+      const scopes = scopeChoice === 'record' ? ['record:control'] : scopeChoice === 'upload' ? ['upload:write'] : ['record:control', 'upload:write'];
+      try {
+        const res = await api.createDeviceToken({ name, scopes });
+        if (res?.snapshot) renderAll(res.snapshot);
+        if ($('newTokenBox') && $('txtNewDeviceToken') && res?.token) {
+          $('txtNewDeviceToken').textContent = res.token;
+          $('newTokenBox').classList.remove('hidden');
+        }
+        if ($('inpDeviceTokenName')) $('inpDeviceTokenName').value = '';
+        showToast('已签发设备 API Token（请立即复制，关闭后不再显示明文）');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnCopyNewToken')) {
+    $('btnCopyNewToken').onclick = async () => {
+      const tok = $('txtNewDeviceToken')?.textContent || '';
+      if (!tok) return;
+      try {
+        if (win.navigator?.clipboard?.writeText) await win.navigator.clipboard.writeText(tok);
+        showToast('已复制设备 Token 到剪贴板');
+      } catch {
+        showToast('请手动选中复制设备 Token');
+      }
+    };
+  }
+  if ($('selCandidateAudio')) {
+    $('selCandidateAudio').onchange = async (e) => {
+      const val = e.target.value;
+      if (!val || val === '__current__' || typeof api.selectCandidateAudio !== 'function') return;
+      try {
+        const next = await api.selectCandidateAudio(state.activeTakeId, val);
+        renderAll(next, { reloadMedia: true });
+        showToast('已切换至所选同会话音轨');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('chkDriftComp')) {
+    $('chkDriftComp').onchange = async (e) => {
+      try {
+        const next = await api.updateAlignment(state.activeTakeId, { driftCompEnabled: e.target.checked });
+        renderAll(next, { reloadMedia: false });
+        if (typeof audioEngine.setDriftPpm === 'function') {
+          audioEngine.setDriftPpm(e.target.checked ? (Number(next.activeTake?.alignment?.driftPpm) || 0) : 0);
+        }
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('selExtCamType')) {
+    $('selExtCamType').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ externalCameraType: e.target.value })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('inpExtCamHost')) {
+    $('inpExtCamHost').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ externalCameraHost: e.target.value.trim() })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('inpExtCamStartUrl')) {
+    $('inpExtCamStartUrl').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ externalCameraStartUrl: e.target.value.trim() })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('inpExtCamStopUrl')) {
+    $('inpExtCamStopUrl').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ externalCameraStopUrl: e.target.value.trim() })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('btnProbeExtCam')) {
+    $('btnProbeExtCam').onclick = async () => {
+      if (typeof api.probeExternalCamera !== 'function') return;
+      try {
+        const res = await api.probeExternalCamera();
+        if (res?.snapshot) renderAll(res.snapshot);
+        showToast(res?.result?.message || '探测完成', res?.result?.ok ? 'ok' : 'err');
+      } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('selHdrPolicy')) {
+    $('selHdrPolicy').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ hdrExportPolicy: e.target.value })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('chkCfrNormalize')) {
+    $('chkCfrNormalize').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ cfrNormalizeExport: e.target.checked })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
+  if ($('chkUseHwEncoder')) {
+    $('chkUseHwEncoder').onchange = async (e) => {
+      try { renderAll(await api.updateSettings({ useHardwareEncoder: e.target.checked })); } catch (err) { showToast(err.message, 'err'); }
+    };
+  }
 
   // Audio FX Live Controls
   $('chkFxEnabled').onchange = (e) => pushFxPatch({ enabled: e.target.checked });
@@ -1329,10 +1753,25 @@ export function initApp(deps = {}) {
       showToast(ev.message, 'ok');
       return;
     }
+    if (ev.type === 'play-desktop-sync-chirp') {
+      playDesktopSyncChirp(ev);
+      return;
+    }
+    if (ev.type === 'daw-led-changed') {
+      if (state) {
+        state.dawControl = { ...(state.dawControl || {}), ledState: ev.ledState };
+        if ($('txtMcuLedStatus') && state.dawControl.midiOutConnected) {
+          const ledTxt = ev.ledState?.recordLed ? '● REC' : ev.ledState?.playLed ? '▶ PLAY' : '■ STOP';
+          $('txtMcuLedStatus').textContent = `MCU 已连接 (${ledTxt})`;
+        }
+      }
+      return;
+    }
     // Incremental topbar updates: never rebuild <select> DOM or overwrite focused user inputs
     if (ev.type === 'studio-one-status') {
       if (state) {
         state.studioOne = ev.status || { running: false };
+        if (ev.songDirConsistency) state.songDirConsistency = ev.songDirConsistency;
         updateTopbarStatusUi();
       }
       return;
@@ -1347,6 +1786,12 @@ export function initApp(deps = {}) {
     if (ev.type === 'recording-state') {
       if (state) {
         state.isRecording = Boolean(ev.isRecording);
+        state.recordingState = {
+          ...(state.recordingState || {}),
+          phase: ev.phase || (ev.isRecording ? 'recording' : 'idle'),
+          sessionId: ev.sessionId ?? null,
+          takeId: ev.takeId ?? null,
+        };
         updateTopbarStatusUi();
       }
       return;
@@ -1357,6 +1802,7 @@ export function initApp(deps = {}) {
       'auto-captured-processed-audio',
       'iphone-video-uploaded',
       'auto-aligned',
+      'proxy-ready',
     ].includes(ev.type);
     if (shouldReload) pendingEventReload = true;
 
@@ -1380,6 +1826,8 @@ export function initApp(deps = {}) {
       showToast(`已收到 iPhone 回传视频：${ev.fileName}`);
     } else if (ev.type === 'auto-aligned') {
       showToast(`已完成自动毫秒对齐：${ev.take?.alignment?.offsetMs} ms`);
+    } else if (ev.type === 'proxy-ready') {
+      showToast('SDR 预览代理已生成，已自动切换至流畅代理预览（导出仍使用原片）');
     }
   });
 

@@ -8,9 +8,21 @@ const path = require('path');
 const EventEmitter = require('events');
 const Busboy = require('busboy');
 const QRCode = require('qrcode');
-const selfsigned = require('selfsigned');
 const { WebSocketServer } = require('ws');
 const { renderMobileCompanionHtml } = require('./mobilePage');
+const {
+  CERT_VALIDITY_DAYS,
+  CERT_MIN_REMAINING_DAYS,
+  normalizeIpList,
+  normalizeDnsNames,
+  extractSanIpsFromX509,
+  isCertValidForTargets,
+  ensureTwoTierCert,
+  getCaInfo,
+  resetLocalCa,
+} = require('./localPki');
+const { MdnsResponder, sanitizeMdnsHostname } = require('./mdnsService');
+const { UploadEngine } = require('./uploadEngine');
 const {
   ALLOWED_VIDEO_EXTS,
   timingSafeTokenEqual,
@@ -18,13 +30,17 @@ const {
   parseCookies,
 } = require('./security');
 
-const CERT_VALIDITY_DAYS = 365;
-const CERT_MIN_REMAINING_DAYS = 30;
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const LAN_COOKIE_NAME = 'tonesync_lan_token';
-const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
-const DEFAULT_MAX_WS_CLIENTS = 4;
+const DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB for legacy single-shot multipart
+const DEFAULT_MAX_WS_CLIENTS = 8;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 12000;
 const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+const MAX_JSON_BODY_BYTES = 256 * 1024;
+const MAX_DYNAMIC_SAN_IPS = 24;
+const IDEMPOTENCY_TTL_MS = 30 * 1000;
+
+const VIRTUAL_IFACE_PATTERN =
+  /vethernet|wsl|hyper-v|virtualbox|vmware|docker|tailscale|loopback|clash|mihomo|sing-?box|wireguard|\bwg\d*\b|zerotier|\bzt[a-z0-9]*\b|\btun\d*\b|\btap\d*\b|\butun\d*\b|wintun|v2ray|nekoray|surge|nordlynx|proton|hamachi|radmin|\bmeta\b/i;
 
 const BASE_SECURITY_HEADERS = Object.freeze({
   'X-Content-Type-Options': 'nosniff',
@@ -33,137 +49,104 @@ const BASE_SECURITY_HEADERS = Object.freeze({
   'Cache-Control': 'no-store',
 });
 
-function listLanIpv4Addresses() {
-  const ifaces = os.networkInterfaces();
+function isRfc1918PrivateIpv4(ip) {
+  if (typeof ip !== 'string' || !net.isIPv4(ip)) return false;
+  return (
+    ip.startsWith('192.168.') ||
+    ip.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(ip)
+  );
+}
+
+function isVirtualOrProxyIpv4(ip) {
+  if (typeof ip !== 'string' || !net.isIPv4(ip)) return true;
+  // Fake-IP benchmark range 198.18.0.0/15 (Clash/Mihomo/Surge TUN)
+  if (/^198\.1[89]\./.test(ip)) return true;
+  // APIPA link-local 169.254.0.0/16
+  if (ip.startsWith('169.254.')) return true;
+  // CGNAT / Tailscale 100.64.0.0/10
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip)) return true;
+  return false;
+}
+
+function scoreLanInterface(name, address) {
+  const lower = String(name || '').toLowerCase();
+  const isVirtualName = VIRTUAL_IFACE_PATTERN.test(lower);
+  const isVirtualIp = isVirtualOrProxyIpv4(address);
+  const isVirtual = isVirtualName || isVirtualIp;
+  const isPrivate = isRfc1918PrivateIpv4(address);
+  const isPhysicalHint = /wi-?fi|wlan|ethernet|以太网|en0|eth0|wlp/.test(lower);
+  const priority =
+    (isVirtual ? -10 : 10) +
+    (isPrivate ? 5 : 0) +
+    (!isVirtual && isPhysicalHint ? 4 : 0);
+  return { name, address, isVirtual, isPrivate, priority };
+}
+
+function listLanIpv4Addresses(ifacesInput = null) {
+  const ifaces = ifacesInput || os.networkInterfaces();
   const candidates = [];
   for (const [name, addrs] of Object.entries(ifaces)) {
     for (const addr of addrs || []) {
       if (addr.family !== 'IPv4' || addr.internal) continue;
-      const lower = name.toLowerCase();
-      const isVirtual = /vethernet|wsl|hyper-v|virtualbox|vmware|docker|tailscale|loopback/.test(lower);
-      const isPrivate =
-        addr.address.startsWith('192.168.') ||
-        addr.address.startsWith('10.') ||
-        /^172\.(1[6-9]|2\d|3[01])\./.test(addr.address);
-      const priority = (isVirtual ? 0 : 10) + (isPrivate ? 5 : 0) + (/wi-fi|wlan|ethernet|以太网/.test(lower) ? 4 : 0);
-      candidates.push({ name, address: addr.address, isVirtual, priority });
+      candidates.push(scoreLanInterface(name, addr.address));
     }
   }
   candidates.sort((a, b) => b.priority - a.priority || a.address.localeCompare(b.address));
   return candidates;
 }
 
-function normalizeIpList(lanIps = []) {
-  const set = new Set(['127.0.0.1']);
-  for (const ip of lanIps || []) {
-    if (typeof ip === 'string' && net.isIPv4(ip.trim())) {
-      set.add(ip.trim());
-    }
-  }
-  return Array.from(set).sort();
+function isCertValidForIps(
+  certPem,
+  keyPem,
+  requiredIps,
+  { minRemainingDays = CERT_MIN_REMAINING_DAYS, nowMs = Date.now(), requiredDns = [], caCertPem = null } = {}
+) {
+  return isCertValidForTargets(certPem, keyPem, requiredIps, {
+    requiredDns,
+    caCertPem,
+    minRemainingDays,
+    nowMs,
+  });
 }
 
-function extractSanIpsFromX509(x509) {
-  const san = x509.subjectAltName || '';
-  const ips = new Set();
-  for (const part of san.split(',')) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith('IP Address:')) {
-      ips.add(trimmed.slice('IP Address:'.length).trim());
-    }
-  }
-  return ips;
-}
-
-function isCertValidForIps(certPem, keyPem, requiredIps, { minRemainingDays = CERT_MIN_REMAINING_DAYS, nowMs = Date.now() } = {}) {
-  try {
-    if (!certPem || !keyPem) return false;
-    const x509 = new crypto.X509Certificate(certPem);
-    const validFromMs = x509.validFromDate ? x509.validFromDate.getTime() : Date.parse(x509.validFrom);
-    const validToMs = x509.validToDate ? x509.validToDate.getTime() : Date.parse(x509.validTo);
-    if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs)) return false;
-    // Reject future-dated or expired/near-expiry certs (<= 30 days remaining)
-    if (validFromMs > nowMs + 5 * 60 * 1000) return false;
-    if (validToMs - nowMs <= minRemainingDays * MS_PER_DAY) return false;
-
-    const privKey = crypto.createPrivateKey(keyPem);
-    if (!x509.checkPrivateKey(privKey)) return false;
-
-    const sanIps = extractSanIpsFromX509(x509);
-    const normalized = normalizeIpList(requiredIps);
-    for (const ip of normalized) {
-      if (!sanIps.has(ip)) return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function ensureSelfSignedCert(certDir, lanIps, { days = CERT_VALIDITY_DAYS, minRemainingDays = CERT_MIN_REMAINING_DAYS, nowMs = Date.now() } = {}) {
-  fs.mkdirSync(certDir, { recursive: true });
+async function ensureSelfSignedCert(
+  certDir,
+  lanIps,
+  {
+    days = CERT_VALIDITY_DAYS,
+    minRemainingDays = CERT_MIN_REMAINING_DAYS,
+    nowMs = Date.now(),
+    dnsNames = [],
+    forceRegenerate = false,
+  } = {}
+) {
+  // Two-tier local Root CA + 365-day leaf cert; enforces private key file permissions (mode: 0o600)
+  const result = ensureTwoTierCert(certDir, lanIps, {
+    dnsNames,
+    days,
+    minRemainingDays,
+    nowMs,
+    forceRegenerate,
+  });
   const keyPath = path.join(certDir, 'lan-key.pem');
-  const certPath = path.join(certDir, 'lan-cert.pem');
-  const metaPath = path.join(certDir, 'lan-ips.json');
-  const ipList = normalizeIpList(lanIps);
-
-  if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+  if (fs.existsSync(keyPath)) {
     try {
-      const cachedKey = fs.readFileSync(keyPath, 'utf8');
-      const cachedCert = fs.readFileSync(certPath, 'utf8');
-      let metaOk = true;
-      if (fs.existsSync(metaPath)) {
-        const prev = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-        const prevSorted = normalizeIpList(Array.isArray(prev) ? prev : []);
-        // Allow reuse when cached SAN already covers every required IP (or matches sorted list)
-        const prevSet = new Set(prevSorted);
-        metaOk = ipList.every((ip) => prevSet.has(ip));
-      }
-      if (metaOk && isCertValidForIps(cachedCert, cachedKey, ipList, { minRemainingDays, nowMs })) {
-        try { fs.chmodSync(keyPath, 0o600); } catch {}
-        const x509 = new crypto.X509Certificate(cachedCert);
-        return {
-          key: cachedKey,
-          cert: cachedCert,
-          ips: Array.from(extractSanIpsFromX509(x509)).sort(),
-          validTo: x509.validTo,
-          regenerated: false,
-        };
-      }
-    } catch {
-      // Regenerate below
-    }
+      fs.chmodSync(keyPath, 0o600);
+    } catch {}
+  } else {
+    fs.writeFileSync(keyPath, result.key, { encoding: 'utf8', mode: 0o600 });
   }
-
-  const altNames = [
-    { type: 2, value: 'localhost' },
-    ...ipList.map((ip) => ({ type: 7, ip })),
-  ];
-  const attrs = [{ name: 'commonName', value: 'Camera2StudioRecording LAN' }];
-  const generated = await Promise.resolve(
-    selfsigned.generate(attrs, {
-      days,
-      keySize: 2048,
-      algorithm: 'sha256',
-      extensions: [
-        { name: 'basicConstraints', cA: false },
-        { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
-        { name: 'extKeyUsage', serverAuth: true },
-        { name: 'subjectAltName', altNames },
-      ],
-    })
-  );
-  fs.writeFileSync(keyPath, generated.private, { encoding: 'utf8', mode: 0o600 });
-  try { fs.chmodSync(keyPath, 0o600); } catch {}
-  fs.writeFileSync(certPath, generated.cert, 'utf8');
-  fs.writeFileSync(metaPath, JSON.stringify(ipList), 'utf8');
-  const x509 = new crypto.X509Certificate(generated.cert);
   return {
-    key: generated.private,
-    cert: generated.cert,
-    ips: ipList,
-    validTo: x509.validTo,
-    regenerated: true,
+    key: result.key,
+    cert: result.cert,
+    caCert: result.caCert,
+    caDer: result.caDer,
+    caFingerprintSha256: result.caFingerprintSha256,
+    ips: result.ips,
+    dnsNames: result.dnsNames,
+    validTo: result.validTo,
+    regenerated: result.regenerated,
   };
 }
 
@@ -196,6 +179,58 @@ function rejectUpgrade(socket, statusLine) {
   } catch {}
 }
 
+function readRawBodyBuffer(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const fail = (statusCode, message) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.statusCode = statusCode;
+      reject(err);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.resume();
+        fail(413, '请求体超出最大限制');
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('aborted', () => fail(499, '客户端中断了请求'));
+    req.on('error', (err) => fail(400, `读取请求失败: ${err.message}`));
+  });
+}
+
+async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  const buf = await readRawBodyBuffer(req, maxBytes);
+  const raw = buf.toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      const err = new Error('JSON 请求体必须是对象');
+      err.statusCode = 400;
+      throw err;
+    }
+    return parsed;
+  } catch (err) {
+    if (err.statusCode) throw err;
+    const parseErr = new Error('无效的 JSON 请求体');
+    parseErr.statusCode = 400;
+    throw parseErr;
+  }
+}
+
 function isValidHostHeaderSyntax(hostHeader) {
   if (hostHeader === undefined) return true;
   if (typeof hostHeader !== 'string' || !hostHeader.trim()) return false;
@@ -208,25 +243,55 @@ function isValidHostHeaderSyntax(hostHeader) {
   }
 }
 
+function sanitizeClientId(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  return clean.length >= 4 ? clean : null;
+}
+
 class LanCompanionServer extends EventEmitter {
   constructor({
     uploadsDir,
+    stagingDir = null,
     certDir,
     httpPort = 38470,
     httpsPort = 38471,
-    heartbeatIntervalMs = 30000,
+    heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
     maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES,
+    maxResumableUploadBytes,
+    maxConcurrentUploads,
     maxWsClients = DEFAULT_MAX_WS_CLIENTS,
+    deviceTokenStore = null,
+    mdnsEnabled = false,
+    mdnsHostLabel = os.hostname(),
   }) {
     super();
     this.uploadsDir = uploadsDir;
+    this.stagingDir = stagingDir;
     this.certDir = certDir;
+    this.requestedHttpPort = httpPort;
+    this.requestedHttpsPort = httpsPort;
     this.httpPort = httpPort;
     this.httpsPort = httpsPort;
-    this.heartbeatIntervalMs = Math.max(50, Number(heartbeatIntervalMs) || 30000);
+    this.httpPortFallback = false;
+    this.httpsPortFallback = false;
+    this.heartbeatIntervalMs = Math.max(50, Number(heartbeatIntervalMs) || DEFAULT_HEARTBEAT_INTERVAL_MS);
     this.maxUploadBytes = Number.isFinite(maxUploadBytes) && maxUploadBytes > 0 ? maxUploadBytes : DEFAULT_MAX_UPLOAD_BYTES;
     this.maxWsClients = Number.isInteger(maxWsClients) && maxWsClients > 0 ? maxWsClients : DEFAULT_MAX_WS_CLIENTS;
     this.pairingToken = crypto.randomBytes(24).toString('base64url');
+    this.deviceTokenStore = deviceTokenStore || null;
+    this.mdnsEnabled = Boolean(mdnsEnabled);
+    this.mdnsResponder = new MdnsResponder({ hostLabel: mdnsHostLabel });
+    this.mdnsHostname = this.mdnsResponder.hostname;
+
+    this.uploadEngine = new UploadEngine({
+      uploadsDir: this.uploadsDir,
+      stagingDir: this.stagingDir,
+      maxResumableUploadBytes,
+      maxConcurrentUploads,
+      onVideoCommitted: async (info) => this._dispatchVideoUploaded(info),
+    });
+
     this.httpServer = null;
     this.httpsServer = null;
     this.wss = null;
@@ -235,10 +300,26 @@ class LanCompanionServer extends EventEmitter {
     this._heartbeatTimer = null;
     this.activeCertPem = null;
     this.activeKeyPem = null;
+    this.activeCaCertPem = null;
+    this.activeCaFingerprint = null;
     this.activeCertIps = new Set();
     this._certRefreshPromise = null;
+    this._idempotencyCache = new Map(); // key -> { status, body, expiresAt }
+
+    // Pluggable callbacks wired by ToneSyncCore
     this.onVideoUploaded = null;
+    this.onStatusRequest = null;
+    this.onRecordingControl = null;
+
     fs.mkdirSync(this.uploadsDir, { recursive: true });
+  }
+
+  async _dispatchVideoUploaded(uploadInfo) {
+    if (typeof this.onVideoUploaded === 'function') {
+      await this.onVideoUploaded(uploadInfo);
+    } else {
+      this.emit('video-uploaded', uploadInfo);
+    }
   }
 
   getActiveIp() {
@@ -251,6 +332,7 @@ class LanCompanionServer extends EventEmitter {
 
   setPreferredIp(ip) {
     this.selectedIp = ip || null;
+    this.mdnsResponder.update({ ip: this.getActiveIp(), httpPort: this.httpPort, httpsPort: this.httpsPort });
     if (this.httpsServer) {
       return this.ensureCertUpToDate(this.selectedIp ? [this.selectedIp] : []).catch(() => ({ updated: false }));
     }
@@ -261,43 +343,60 @@ class LanCompanionServer extends EventEmitter {
     const detected = listLanIpv4Addresses().map((c) => c.address);
     const merged = [...detected, ...extraIps];
     if (this.selectedIp) merged.push(this.selectedIp);
-    return normalizeIpList(merged);
+    return normalizeIpList(merged).slice(0, MAX_DYNAMIC_SAN_IPS);
+  }
+
+  _collectDesiredCertDnsNames() {
+    return normalizeDnsNames(['localhost', this.mdnsHostname]);
   }
 
   async ensureCertUpToDate(extraIps = []) {
     const desiredIps = this._collectDesiredCertIps(extraIps);
+    const desiredDns = this._collectDesiredCertDnsNames();
     if (
       this.activeCertPem &&
       this.activeKeyPem &&
-      isCertValidForIps(this.activeCertPem, this.activeKeyPem, desiredIps)
+      isCertValidForIps(this.activeCertPem, this.activeKeyPem, desiredIps, {
+        requiredDns: desiredDns,
+        caCertPem: this.activeCaCertPem,
+      })
     ) {
       return { updated: false, ips: Array.from(this.activeCertIps).sort() };
     }
 
     if (this._certRefreshPromise) {
       await this._certRefreshPromise;
-      // Re-check in case a newer IP was requested while previous refresh ran
       const recheckIps = this._collectDesiredCertIps(extraIps);
       if (
         this.activeCertPem &&
         this.activeKeyPem &&
-        isCertValidForIps(this.activeCertPem, this.activeKeyPem, recheckIps)
+        isCertValidForIps(this.activeCertPem, this.activeKeyPem, recheckIps, {
+          requiredDns: desiredDns,
+          caCertPem: this.activeCaCertPem,
+        })
       ) {
         return { updated: false, ips: Array.from(this.activeCertIps).sort() };
       }
     }
 
     const run = (async () => {
-      // Union with previously active SAN IPs when regenerating so existing trusted clients stay covered
-      const unionIps = normalizeIpList([...desiredIps, ...this.activeCertIps]);
-      const result = await ensureSelfSignedCert(this.certDir, unionIps);
+      const unionIps = normalizeIpList([...desiredIps, ...this.activeCertIps]).slice(0, MAX_DYNAMIC_SAN_IPS);
+      const result = await ensureSelfSignedCert(this.certDir, unionIps, { dnsNames: desiredDns });
       this.activeCertPem = result.cert;
       this.activeKeyPem = result.key;
+      this.activeCaCertPem = result.caCert;
+      this.activeCaFingerprint = result.caFingerprintSha256;
       this.activeCertIps = new Set(result.ips);
       if (this.httpsServer && typeof this.httpsServer.setSecureContext === 'function') {
         this.httpsServer.setSecureContext({ key: result.key, cert: result.cert });
       }
-      this.emit('cert-updated', { ips: result.ips, validTo: result.validTo, regenerated: result.regenerated });
+      this.emit('cert-updated', {
+        ips: result.ips,
+        dnsNames: result.dnsNames,
+        validTo: result.validTo,
+        caFingerprintSha256: result.caFingerprintSha256,
+        regenerated: result.regenerated,
+      });
       return { updated: true, ips: result.ips, validTo: result.validTo, regenerated: result.regenerated };
     })();
 
@@ -311,6 +410,34 @@ class LanCompanionServer extends EventEmitter {
     }
   }
 
+  async resetLocalCa() {
+    const desiredIps = this._collectDesiredCertIps();
+    const desiredDns = this._collectDesiredCertDnsNames();
+    const result = resetLocalCa(this.certDir, desiredIps, { dnsNames: desiredDns });
+    this.activeCertPem = result.cert;
+    this.activeKeyPem = result.key;
+    this.activeCaCertPem = result.caCert;
+    this.activeCaFingerprint = result.caFingerprintSha256;
+    this.activeCertIps = new Set(result.ips);
+    if (this.httpsServer && typeof this.httpsServer.setSecureContext === 'function') {
+      this.httpsServer.setSecureContext({ key: result.key, cert: result.cert });
+    }
+    this.emit('cert-updated', {
+      ips: result.ips,
+      dnsNames: result.dnsNames,
+      validTo: result.validTo,
+      caFingerprintSha256: result.caFingerprintSha256,
+      regenerated: true,
+      caReset: true,
+    });
+    return {
+      ok: true,
+      caFingerprintSha256: result.caFingerprintSha256,
+      validTo: result.validTo,
+      ips: result.ips,
+    };
+  }
+
   rotatePairingToken() {
     this.pairingToken = crypto.randomBytes(24).toString('base64url');
     for (const ws of Array.from(this.clients)) {
@@ -321,22 +448,48 @@ class LanCompanionServer extends EventEmitter {
     return this.getUrls();
   }
 
+  getConnectedClientsInfo() {
+    return Array.from(this.clients).map((ws) => ({
+      clientId: ws.clientId || null,
+      mode: ws.clientMode || 'native',
+      camReady: Boolean(ws.camReady),
+      connectedAt: ws.connectedAt || 0,
+    }));
+  }
+
   getUrls() {
     const ip = this.getActiveIp();
     const tokenParam = encodeURIComponent(this.pairingToken);
     const httpBaseUrl = `http://${ip}:${this.httpPort}`;
     const httpsBaseUrl = `https://${ip}:${this.httpsPort}`;
+    const mdnsHttpBaseUrl = `http://${this.mdnsHostname}:${this.httpPort}`;
+    const mdnsHttpsBaseUrl = `https://${this.mdnsHostname}:${this.httpsPort}`;
+    const caInfo = this.activeCaFingerprint
+      ? { fingerprintSha256: this.activeCaFingerprint }
+      : getCaInfo(this.certDir);
     return {
       ip,
       interfaces: listLanIpv4Addresses(),
       httpPort: this.httpPort,
       httpsPort: this.httpsPort,
+      httpPortFallback: this.httpPortFallback,
+      httpsPortFallback: this.httpsPortFallback,
+      portFallback: Boolean(this.httpPortFallback || this.httpsPortFallback),
       pairingToken: this.pairingToken,
       httpBaseUrl,
       httpsBaseUrl,
       httpUrl: `${httpBaseUrl}/?token=${tokenParam}`,
       httpsUrl: `${httpsBaseUrl}/?token=${tokenParam}`,
+      mdnsHostname: this.mdnsHostname,
+      mdnsActive: Boolean(this.mdnsResponder?.active),
+      mdnsHttpBaseUrl,
+      mdnsHttpsBaseUrl,
+      mdnsHttpUrl: `${mdnsHttpBaseUrl}/?token=${tokenParam}`,
+      mdnsHttpsUrl: `${mdnsHttpsBaseUrl}/?token=${tokenParam}`,
+      caCertUrl: `${httpBaseUrl}/api/ca.cer?token=${tokenParam}`,
+      caFingerprintSha256: caInfo.fingerprintSha256 || null,
       connectedClients: this.clients.size,
+      clients: this.getConnectedClientsInfo(),
     };
   }
 
@@ -385,24 +538,58 @@ class LanCompanionServer extends EventEmitter {
     }
   }
 
-  _extractRequestHostname(req) {
-    const rawHost = req.headers && req.headers.host;
-    if (!rawHost || typeof rawHost !== 'string') return null;
-    try {
-      const parsed = new URL(`http://${rawHost}`);
-      return parsed.hostname || null;
-    } catch {
-      return null;
+  /**
+   * Validates the HTTP/WS Host header against DNS rebinding, host reflection, and SAN pollution (C3).
+   */
+  _validateHostHeader(hostHeader, isHttps) {
+    if (hostHeader === undefined) {
+      return { ok: true, hostname: null, isDynamicPrivateIp: false };
     }
+    if (!isValidHostHeaderSyntax(hostHeader)) {
+      return { ok: false, status: 400, error: 'Invalid Host header' };
+    }
+    let parsed;
+    try {
+      parsed = new URL(`http://${hostHeader}`);
+    } catch {
+      return { ok: false, status: 400, error: 'Invalid Host header' };
+    }
+
+    const hostname = parsed.hostname.toLowerCase();
+    const expectedPort = String(isHttps ? this.httpsPort : this.httpPort);
+    const actualPort = parsed.port || (isHttps ? '443' : '80');
+
+    if (expectedPort !== '0' && parsed.port && actualPort !== expectedPort) {
+      return { ok: false, status: 403, error: 'Forbidden Host port' };
+    }
+
+    const knownHosts = new Set([
+      '127.0.0.1',
+      'localhost',
+      '[::1]',
+      '::1',
+      this.mdnsHostname.toLowerCase(),
+      this.getActiveIp(),
+      ...listLanIpv4Addresses().map((c) => c.address),
+    ]);
+    if (this.selectedIp) knownHosts.add(this.selectedIp);
+
+    if (knownHosts.has(hostname)) {
+      return { ok: true, hostname, isDynamicPrivateIp: false };
+    }
+
+    // Allow dynamic RFC1918 private LAN IPv4 (e.g. Windows Mobile Hotspot 192.168.137.1)
+    // ONLY when port strictly matches the active listening port
+    if (isRfc1918PrivateIpv4(hostname) && (expectedPort === '0' || actualPort === expectedPort)) {
+      return { ok: true, hostname, isDynamicPrivateIp: true };
+    }
+
+    return { ok: false, status: 403, error: 'Forbidden Host header' };
   }
 
-  _extractToken(req, urlObj = null) {
-    if (urlObj) {
-      const qToken = urlObj.searchParams.get('token');
-      if (qToken) return qToken;
-    }
+  _extractToken(req, urlObj = null, { allowCookie = true, allowQuery = true } = {}) {
     const headerToken = req.headers['x-tonesync-token'];
-    if (typeof headerToken === 'string' && headerToken) return headerToken;
+    if (typeof headerToken === 'string' && headerToken.trim()) return headerToken.trim();
 
     const auth = req.headers.authorization;
     if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
@@ -410,15 +597,41 @@ class LanCompanionServer extends EventEmitter {
       if (bearer) return bearer;
     }
 
-    const cookies = parseCookies(req.headers.cookie);
-    if (cookies[LAN_COOKIE_NAME]) return cookies[LAN_COOKIE_NAME];
+    if (allowQuery && urlObj) {
+      const qToken = urlObj.searchParams.get('token');
+      if (qToken) return qToken;
+    }
+
+    if (allowCookie) {
+      const cookies = parseCookies(req.headers.cookie);
+      if (cookies[LAN_COOKIE_NAME]) return cookies[LAN_COOKIE_NAME];
+    }
 
     return null;
   }
 
+  _authorizeRequest(req, urlObj = null, { allowCookie = true, allowQuery = true, requiredScope = null } = {}) {
+    const candidate = this._extractToken(req, urlObj, { allowCookie, allowQuery });
+    if (!candidate) {
+      return { ok: false, statusCode: 401, error: 'Unauthorized' };
+    }
+    if (timingSafeTokenEqual(candidate, this.pairingToken)) {
+      return { ok: true, kind: 'pairing', scopes: ['record:control', 'upload:write'] };
+    }
+    if (this.deviceTokenStore) {
+      const verdict = this.deviceTokenStore.verify(candidate, requiredScope);
+      if (verdict.ok) {
+        return { ok: true, kind: 'device', tokenId: verdict.tokenId, name: verdict.name, scopes: verdict.scopes };
+      }
+      if (verdict.statusCode === 403) {
+        return { ok: false, statusCode: 403, error: `Forbidden: token lacks required scope (${requiredScope})` };
+      }
+    }
+    return { ok: false, statusCode: 401, error: 'Unauthorized' };
+  }
+
   _isAuthorized(req, urlObj = null) {
-    const candidate = this._extractToken(req, urlObj);
-    return timingSafeTokenEqual(candidate, this.pairingToken);
+    return this._authorizeRequest(req, urlObj, { allowCookie: true, allowQuery: true }).ok;
   }
 
   _isAllowedOrigin(req, isHttps) {
@@ -437,21 +650,61 @@ class LanCompanionServer extends EventEmitter {
     const actualPort = parsed.port || (isHttps ? '443' : '80');
     if (actualPort !== expectedPort) return false;
 
+    const host = parsed.hostname.toLowerCase();
     const allowedHosts = new Set([
       '127.0.0.1',
       'localhost',
       '[::1]',
       '::1',
+      this.mdnsHostname.toLowerCase(),
       this.getActiveIp(),
       ...listLanIpv4Addresses().map((c) => c.address),
     ]);
-    return allowedHosts.has(parsed.hostname.toLowerCase());
+    if (this.selectedIp) allowedHosts.add(this.selectedIp);
+    if (allowedHosts.has(host)) return true;
+    if (isRfc1918PrivateIpv4(host)) return true;
+    return false;
+  }
+
+  _checkWriteCsrfHeaders(req, isHttps) {
+    if (!this._isAllowedOrigin(req, isHttps)) {
+      return { ok: false, status: 403, error: 'Forbidden origin' };
+    }
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      return { ok: false, status: 403, error: 'Cross-site request forbidden' };
+    }
+    return { ok: true };
+  }
+
+  _getIdempotencyCached(scopeKey, rawKey) {
+    if (typeof rawKey !== 'string' || !rawKey.trim()) return null;
+    const key = `${scopeKey}::${rawKey.trim().slice(0, 128)}`;
+    const now = Date.now();
+    // Prune expired entries opportunistically
+    if (this._idempotencyCache.size > 128) {
+      for (const [k, v] of this._idempotencyCache.entries()) {
+        if (v.expiresAt <= now) this._idempotencyCache.delete(k);
+      }
+    }
+    const hit = this._idempotencyCache.get(key);
+    if (hit && hit.expiresAt > now) {
+      return hit;
+    }
+    return null;
+  }
+
+  _setIdempotencyCache(scopeKey, rawKey, status, body) {
+    if (typeof rawKey !== 'string' || !rawKey.trim()) return;
+    const key = `${scopeKey}::${rawKey.trim().slice(0, 128)}`;
+    this._idempotencyCache.set(key, { status, body, expiresAt: Date.now() + IDEMPOTENCY_TTL_MS });
   }
 
   async _handleHttpRequest(req, res, isHttps) {
     try {
-      if (!isValidHostHeaderSyntax(req.headers.host)) {
-        sendJson(res, 400, { ok: false, error: 'Invalid Host header' });
+      const hostCheck = this._validateHostHeader(req.headers.host, isHttps);
+      if (!hostCheck.ok) {
+        sendJson(res, hostCheck.status, { ok: false, error: hostCheck.error });
         return;
       }
 
@@ -463,7 +716,10 @@ class LanCompanionServer extends EventEmitter {
         return;
       }
 
-      if (req.method === 'GET' && (urlObj.pathname === '/' || urlObj.pathname === '/mobile')) {
+      const p = urlObj.pathname;
+
+      // 1. Mobile Companion HTML page
+      if (req.method === 'GET' && (p === '/' || p === '/mobile')) {
         if (!this._isAuthorized(req, urlObj)) {
           if (!res.headersSent) {
             res.writeHead(401, {
@@ -475,11 +731,16 @@ class LanCompanionServer extends EventEmitter {
           return;
         }
         const urls = this.getUrls();
-        const reqHost = this._extractRequestHostname(req);
-        const effectiveHost = reqHost || urls.ip;
+        const effectiveHost = hostCheck.hostname || urls.ip;
 
-        // Ensure HTTPS certificate SAN covers the host IP currently used by the mobile client
-        if (this.httpsServer && net.isIPv4(effectiveHost) && !this.activeCertIps.has(effectiveHost)) {
+        // Ensure HTTPS certificate SAN covers verified private LAN IP (capped at MAX_DYNAMIC_SAN_IPS)
+        if (
+          this.httpsServer &&
+          net.isIPv4(effectiveHost) &&
+          (isRfc1918PrivateIpv4(effectiveHost) || effectiveHost === '127.0.0.1') &&
+          !this.activeCertIps.has(effectiveHost) &&
+          this.activeCertIps.size < MAX_DYNAMIC_SAN_IPS
+        ) {
           try {
             await this.ensureCertUpToDate([effectiveHost]);
           } catch {
@@ -492,12 +753,16 @@ class LanCompanionServer extends EventEmitter {
           : effectiveHost;
         const tokenParam = encodeURIComponent(this.pairingToken);
         const cspNonce = crypto.randomBytes(16).toString('base64');
+        const caInfo = getCaInfo(this.certDir);
         const html = renderMobileCompanionHtml({
           httpUrl: `http://${formattedHost}:${this.httpPort}/?token=${tokenParam}`,
           httpsUrl: `https://${formattedHost}:${this.httpsPort}/?token=${tokenParam}`,
           isHttps,
           pairingToken: this.pairingToken,
           cspNonce,
+          caCertUrl: `/api/ca.cer?token=${tokenParam}`,
+          caFingerprintSha256: this.activeCaFingerprint || caInfo.fingerprintSha256 || '',
+          mdnsHostname: this.mdnsHostname,
         });
         const cookieAttrs = `${LAN_COOKIE_NAME}=${tokenParam}; HttpOnly; SameSite=Strict; Path=/${isHttps ? '; Secure' : ''}`;
         if (!res.headersSent) {
@@ -513,27 +778,239 @@ class LanCompanionServer extends EventEmitter {
         return;
       }
 
-      if (req.method === 'GET' && urlObj.pathname === '/api/health') {
-        if (!this._isAuthorized(req, urlObj)) {
-          sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      // 2. Local Root CA public certificate download (DER .cer for iOS profile install)
+      if (req.method === 'GET' && p === '/api/ca.cer') {
+        const auth = this._authorizeRequest(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
           return;
         }
-        sendJson(res, 200, { ok: true, connectedClients: this.clients.size });
+        const caInfo = getCaInfo(this.certDir);
+        if (!caInfo.exists || !caInfo.caDer) {
+          sendJson(res, 404, { ok: false, error: 'Local Root CA not initialized' });
+          return;
+        }
+        if (!res.headersSent) {
+          res.writeHead(200, {
+            'Content-Type': 'application/pkix-cert',
+            'Content-Disposition': 'attachment; filename="Camera2StudioRecording-RootCA.cer"',
+            'Content-Length': caInfo.caDer.length,
+            'X-CA-Fingerprint-SHA256': caInfo.fingerprintSha256 || '',
+            ...BASE_SECURITY_HEADERS,
+          });
+          res.end(caInfo.caDer);
+        }
         return;
       }
 
-      if (req.method === 'POST' && urlObj.pathname === '/api/upload-video') {
-        if (!this._isAuthorized(req, urlObj)) {
-          sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      // 3. Health check
+      if (req.method === 'GET' && p === '/api/health') {
+        const auth = this._authorizeRequest(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
           return;
         }
-        if (!this._isAllowedOrigin(req, isHttps)) {
-          sendJson(res, 403, { ok: false, error: 'Forbidden origin' });
+        sendJson(res, 200, {
+          ok: true,
+          connectedClients: this.clients.size,
+          mdnsHostname: this.mdnsHostname,
+          mdnsActive: Boolean(this.mdnsResponder?.active),
+        });
+        return;
+      }
+
+      // 4. v1 Status endpoint (for Shortcuts & external automation)
+      if (req.method === 'GET' && p === '/api/v1/status') {
+        const auth = this._authorizeRequest(req, urlObj, { allowCookie: true, allowQuery: true });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
           return;
         }
-        const secFetchSite = req.headers['sec-fetch-site'];
-        if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
-          sendJson(res, 403, { ok: false, error: 'Cross-site upload forbidden' });
+        const payload =
+          typeof this.onStatusRequest === 'function'
+            ? await this.onStatusRequest()
+            : { ok: true, phase: 'idle', isRecording: false, serverTimeMs: Date.now() };
+        sendJson(res, 200, { ok: true, ...payload });
+        return;
+      }
+
+      // 5. v1 Recording control endpoints (Header token strictly required; scope = record:control)
+      if (
+        req.method === 'POST' &&
+        (p === '/api/v1/recording/start' || p === '/api/v1/recording/stop' || p === '/api/v1/recording/toggle')
+      ) {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: false,
+          allowQuery: false,
+          requiredScope: 'record:control',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const csrf = this._checkWriteCsrfHeaders(req, isHttps);
+        if (!csrf.ok) {
+          sendJson(res, csrf.status, { ok: false, error: csrf.error });
+          return;
+        }
+
+        const idemKey = req.headers['idempotency-key'];
+        const cached = this._getIdempotencyCached(p, idemKey);
+        if (cached) {
+          sendJson(res, cached.status, { ...cached.body, idempotentReplay: true });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        const action = p.endsWith('/start') ? 'start' : p.endsWith('/stop') ? 'stop' : 'toggle';
+        if (typeof this.onRecordingControl !== 'function') {
+          sendJson(res, 503, { ok: false, error: 'Recording controller unavailable' });
+          return;
+        }
+        const result = await this.onRecordingControl(action, body, { auth });
+        const status = Number.isInteger(result?.statusCode) ? result.statusCode : (result?.ok === false ? 409 : 200);
+        const cleanBody = { ...result };
+        delete cleanBody.statusCode;
+        this._setIdempotencyCache(p, idemKey, status, cleanBody);
+        sendJson(res, status, cleanBody);
+        return;
+      }
+
+      // 6. v1 Unified Upload Engine endpoints (Header token strictly required on writes; scope = upload:write)
+      if (req.method === 'POST' && p === '/api/v1/uploads/init') {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: false,
+          allowQuery: false,
+          requiredScope: 'upload:write',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const csrf = this._checkWriteCsrfHeaders(req, isHttps);
+        if (!csrf.ok) {
+          sendJson(res, csrf.status, { ok: false, error: csrf.error });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = await this.uploadEngine.initUpload(body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const uploadChunkMatch = /^\/api\/v1\/uploads\/([a-zA-Z0-9_-]+)\/chunk$/.exec(p);
+      if (req.method === 'PUT' && uploadChunkMatch) {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: false,
+          allowQuery: false,
+          requiredScope: 'upload:write',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const csrf = this._checkWriteCsrfHeaders(req, isHttps);
+        if (!csrf.ok) {
+          sendJson(res, csrf.status, { ok: false, error: csrf.error });
+          return;
+        }
+        const bodyBuf = await readRawBodyBuffer(req, 64 * 1024 * 1024);
+        const seq = urlObj.searchParams.get('seq');
+        const offset = urlObj.searchParams.get('offset');
+        const endOfStream = urlObj.searchParams.get('endOfStream') === '1' || urlObj.searchParams.get('endOfStream') === 'true';
+        const result = await this.uploadEngine.writeChunk(uploadChunkMatch[1], bodyBuf, {
+          seq,
+          offset,
+          endOfStream,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const uploadStatusMatch = /^\/api\/v1\/uploads\/([a-zA-Z0-9_-]+)\/status$/.exec(p);
+      if (req.method === 'GET' && uploadStatusMatch) {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: true,
+          allowQuery: true,
+          requiredScope: 'upload:write',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const result = this.uploadEngine.getStatus(uploadStatusMatch[1]);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const uploadCompleteMatch = /^\/api\/v1\/uploads\/([a-zA-Z0-9_-]+)\/complete$/.exec(p);
+      if (req.method === 'POST' && uploadCompleteMatch) {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: false,
+          allowQuery: false,
+          requiredScope: 'upload:write',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const csrf = this._checkWriteCsrfHeaders(req, isHttps);
+        if (!csrf.ok) {
+          sendJson(res, csrf.status, { ok: false, error: csrf.error });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const result = await this.uploadEngine.completeUpload(uploadCompleteMatch[1], {
+          salvage: Boolean(body.salvage),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const uploadDeleteMatch = /^\/api\/v1\/uploads\/([a-zA-Z0-9_-]+)$/.exec(p);
+      if (req.method === 'DELETE' && uploadDeleteMatch) {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: false,
+          allowQuery: false,
+          requiredScope: 'upload:write',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const csrf = this._checkWriteCsrfHeaders(req, isHttps);
+        if (!csrf.ok) {
+          sendJson(res, csrf.status, { ok: false, error: csrf.error });
+          return;
+        }
+        const result = await this.uploadEngine.abortUpload(uploadDeleteMatch[1]);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 7. Shortcuts / Mobile single-shot upload (/api/v1/upload-video supports multipart AND raw binary stream)
+      if (req.method === 'POST' && (p === '/api/upload-video' || p === '/api/v1/upload-video')) {
+        const auth = this._authorizeRequest(req, urlObj, {
+          allowCookie: false,
+          allowQuery: false,
+          requiredScope: 'upload:write',
+        });
+        if (!auth.ok) {
+          sendJson(res, auth.statusCode, { ok: false, error: auth.error });
+          return;
+        }
+        const csrf = this._checkWriteCsrfHeaders(req, isHttps);
+        if (!csrf.ok) {
+          sendJson(res, csrf.status, { ok: false, error: csrf.error });
+          return;
+        }
+        const contentType = String(req.headers['content-type'] || '');
+        if (p === '/api/v1/upload-video' && !/^multipart\/form-data\b/i.test(contentType)) {
+          const result = await this.uploadEngine.handleRawBinaryStream(req, {
+            maxBytes: this.uploadEngine.maxResumableUploadBytes,
+            onCommitted: async (info) => this._dispatchVideoUploaded(info),
+          });
+          sendJson(res, 200, result);
           return;
         }
         this._handleVideoUpload(req, res);
@@ -541,9 +1018,10 @@ class LanCompanionServer extends EventEmitter {
       }
 
       sendJson(res, 404, { ok: false, error: 'Not found' });
-    } catch {
+    } catch (err) {
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
       if (!res.headersSent) {
-        sendJson(res, 500, { ok: false, error: 'Internal Server Error' });
+        sendJson(res, status, { ok: false, error: err?.message || 'Internal Server Error' });
       } else {
         res.destroy();
       }
@@ -698,7 +1176,6 @@ class LanCompanionServer extends EventEmitter {
         });
         fileStream.once('error', reject);
       });
-      // Immediately attach catch handler to prevent UnhandledPromiseRejection if bb errors before finish
       writeDone.catch(() => {});
 
       fileStream.on('limit', () => {
@@ -769,18 +1246,24 @@ class LanCompanionServer extends EventEmitter {
           return;
         }
 
+        const sessionId = typeof req.headers['x-tonesync-session'] === 'string'
+          ? req.headers['x-tonesync-session'].trim().slice(0, 64)
+          : null;
+        const takeId = typeof req.headers['x-tonesync-take'] === 'string'
+          ? req.headers['x-tonesync-take'].trim().slice(0, 64)
+          : null;
+
         const uploadInfo = {
           path: savedPath,
           fileName: savedFileName,
           originalName,
           sizeBytes,
+          sessionId: sessionId || null,
+          takeId: takeId || null,
+          source: 'multipart',
         };
 
-        if (typeof this.onVideoUploaded === 'function') {
-          await this.onVideoUploaded(uploadInfo);
-        } else {
-          this.emit('video-uploaded', uploadInfo);
-        }
+        await this._dispatchVideoUploaded(uploadInfo);
 
         finished = true;
         sendJson(res, 200, { ok: true, fileName: savedFileName, sizeBytes });
@@ -793,11 +1276,27 @@ class LanCompanionServer extends EventEmitter {
     req.pipe(bb);
   }
 
+  _evictDuplicateClientId(clientId, exceptWs = null) {
+    if (!clientId) return 0;
+    let evicted = 0;
+    for (const existing of Array.from(this.clients)) {
+      if (existing === exceptWs) continue;
+      if (existing.clientId === clientId) {
+        this._removeClient(existing);
+        try { existing.close(1000, 'Superseded by reconnect'); } catch {}
+        try { existing.terminate(); } catch {}
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
   _bindUpgrade(server, isHttps) {
     server.on('upgrade', (request, socket, head) => {
       try {
-        if (!isValidHostHeaderSyntax(request.headers.host)) {
-          rejectUpgrade(socket, '400 Bad Request');
+        const hostCheck = this._validateHostHeader(request.headers.host, isHttps);
+        if (!hostCheck.ok) {
+          rejectUpgrade(socket, hostCheck.status === 400 ? '400 Bad Request' : '403 Forbidden');
           return;
         }
 
@@ -824,12 +1323,19 @@ class LanCompanionServer extends EventEmitter {
           return;
         }
 
+        // Pre-evict stale socket with the same clientId BEFORE checking maxWsClients (C5, #17)
+        const clientId = sanitizeClientId(urlObj.searchParams.get('clientId'));
+        if (clientId) {
+          this._evictDuplicateClientId(clientId);
+        }
+
         if (this.clients.size >= this.maxWsClients) {
           rejectUpgrade(socket, '429 Too Many Requests');
           return;
         }
 
         this.wss.handleUpgrade(request, socket, head, (ws) => {
+          ws.clientId = clientId || null;
           this.wss.emit('connection', ws, request);
         });
       } catch {
@@ -867,6 +1373,9 @@ class LanCompanionServer extends EventEmitter {
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
     this.wss.on('connection', (ws) => {
       ws.isAlive = true;
+      ws.connectedAt = Date.now();
+      ws.clientMode = ws.clientMode || 'native';
+      ws.camReady = Boolean(ws.camReady);
       this.clients.add(ws);
       this.emit('clients-changed', this.clients.size);
 
@@ -893,7 +1402,26 @@ class LanCompanionServer extends EventEmitter {
           this.emit('mobile-request-start', msg, ws);
         } else if (msg.type === 'mobile_request_stop') {
           this.emit('mobile-request-stop', msg, ws);
+        } else if (msg.type === 'mobile_request_cancel') {
+          this.emit('mobile-request-cancel', msg, ws);
+        } else if (msg.type === 'mobile_request_discard_restart') {
+          this.emit('mobile-request-discard-restart', msg, ws);
+        } else if (msg.type === 'mobile_rec_failed') {
+          this.emit('mobile-rec-failed', msg, ws);
+        } else if (msg.type === 'mobile_webcam_interrupted') {
+          this.emit('mobile-webcam-interrupted', msg, ws);
+        } else if (msg.type === 'client_status') {
+          if (msg.mode === 'webcam' || msg.mode === 'native') ws.clientMode = msg.mode;
+          if (typeof msg.camReady === 'boolean') ws.camReady = msg.camReady;
+          this.emit('client-status', msg, ws);
         } else if (msg.type === 'hello') {
+          const cid = sanitizeClientId(msg.clientId);
+          if (cid) {
+            ws.clientId = cid;
+            this._evictDuplicateClientId(cid, ws);
+          }
+          if (msg.mode === 'webcam' || msg.mode === 'native') ws.clientMode = msg.mode;
+          if (typeof msg.camReady === 'boolean') ws.camReady = msg.camReady;
           this.emit('client-hello', msg, ws);
         }
       });
@@ -914,10 +1442,14 @@ class LanCompanionServer extends EventEmitter {
         }
       });
     });
+    // Issue #19: remove Node's 5-minute default requestTimeout so multi-GB 4K uploads never cut off
+    this.httpServer.requestTimeout = 0;
+    this.httpServer.headersTimeout = 30000;
     this._bindUpgrade(this.httpServer, false);
     await new Promise((resolve, reject) => {
       this.httpServer.once('error', (err) => {
         if (err.code === 'EADDRINUSE') {
+          this.httpPortFallback = true;
           this.httpServer.listen(0, '0.0.0.0', resolve);
         } else {
           reject(err);
@@ -927,11 +1459,14 @@ class LanCompanionServer extends EventEmitter {
     });
     this.httpPort = this.httpServer.address().port;
 
-    // Listen on HTTPS with self-signed cert (for iPhone Safari live camera)
+    // Listen on HTTPS with two-tier local Root CA + 365-day leaf cert
     const desiredIps = this._collectDesiredCertIps();
-    const certInfo = await ensureSelfSignedCert(this.certDir, desiredIps);
+    const desiredDns = this._collectDesiredCertDnsNames();
+    const certInfo = await ensureSelfSignedCert(this.certDir, desiredIps, { dnsNames: desiredDns });
     this.activeCertPem = certInfo.cert;
     this.activeKeyPem = certInfo.key;
+    this.activeCaCertPem = certInfo.caCert;
+    this.activeCaFingerprint = certInfo.caFingerprintSha256;
     this.activeCertIps = new Set(certInfo.ips);
 
     this.httpsServer = https.createServer({ key: certInfo.key, cert: certInfo.cert }, (req, res) => {
@@ -942,10 +1477,13 @@ class LanCompanionServer extends EventEmitter {
         }
       });
     });
+    this.httpsServer.requestTimeout = 0;
+    this.httpsServer.headersTimeout = 30000;
     this._bindUpgrade(this.httpsServer, true);
     await new Promise((resolve, reject) => {
       this.httpsServer.once('error', (err) => {
         if (err.code === 'EADDRINUSE') {
+          this.httpsPortFallback = true;
           this.httpsServer.listen(0, '0.0.0.0', resolve);
         } else {
           reject(err);
@@ -955,6 +1493,12 @@ class LanCompanionServer extends EventEmitter {
     });
     this.httpsPort = this.httpsServer.address().port;
 
+    if (this.mdnsEnabled) {
+      await this.mdnsResponder
+        .start({ ip: this.getActiveIp(), httpPort: this.httpPort, httpsPort: this.httpsPort })
+        .catch(() => {});
+    }
+
     return this.getUrls();
   }
 
@@ -963,6 +1507,8 @@ class LanCompanionServer extends EventEmitter {
       clearInterval(this._heartbeatTimer);
       this._heartbeatTimer = null;
     }
+    this.uploadEngine.dispose();
+    await this.mdnsResponder.stop().catch(() => {});
     for (const ws of Array.from(this.clients)) {
       try { ws.terminate(); } catch {}
     }
@@ -993,10 +1539,16 @@ class LanCompanionServer extends EventEmitter {
 module.exports = {
   CERT_VALIDITY_DAYS,
   CERT_MIN_REMAINING_DAYS,
+  DEFAULT_MAX_WS_CLIENTS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
   LanCompanionServer,
+  isRfc1918PrivateIpv4,
+  isVirtualOrProxyIpv4,
+  scoreLanInterface,
   listLanIpv4Addresses,
   normalizeIpList,
   extractSanIpsFromX509,
   isCertValidForIps,
   ensureSelfSignedCert,
+  sanitizeMdnsHostname,
 };

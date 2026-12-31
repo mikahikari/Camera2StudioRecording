@@ -75,15 +75,55 @@ class ProjectStore {
       settings: {
         studioOneSongDir: '',
         roundTripWatchDir: path.join(this.dataDir, 'roundtrip_in'),
+        videoImportWatchDir: '',
         exportDir: path.join(this.dataDir, '..', 'exports'),
         recordHotkey: 'numpad_multiply',
         stopHotkey: 'space',
         countdownSec: 3,
         syncBeepEnabled: true,
+        desktopChirpPrimary: true,
         preferredLanIp: '',
+        dawControlMode: 'auto',
+        dawMidiOutPort: '',
+        dawMidiInPort: '',
+        autoCreateTakeOnRecord: true,
+        autoGenerateSdrProxy: true,
+        hdrExportPolicy: 'auto',
+        cfrNormalizeExport: false,
+        useHardwareEncoder: true,
+        externalCameraType: 'none',
+        externalCameraHost: '',
+        externalCameraStartUrl: '',
+        externalCameraStopUrl: '',
+        externalCameraToken: '',
+        mdnsEnabled: true,
+        globalShortcutsEnabled: true,
       },
       activeTakeId: null,
       takes: [],
+      sessions: [],
+    };
+  }
+
+  _normalizeSession(session) {
+    if (!session || typeof session !== 'object') return null;
+    if (typeof session.sessionId !== 'string' || !session.sessionId.trim()) return null;
+    const allowedStatuses = new Set(['active', 'completed', 'discarded']);
+    const status = allowedStatuses.has(session.status) ? session.status : 'completed';
+    return {
+      sessionId: session.sessionId.trim(),
+      takeId: typeof session.takeId === 'string' && session.takeId.trim() ? session.takeId.trim() : null,
+      status,
+      origin: typeof session.origin === 'string' ? session.origin : 'desktop',
+      startedAtMs: toNullableFiniteNumber(session.startedAtMs),
+      dawStartedAtMs: toNullableFiniteNumber(session.dawStartedAtMs),
+      stoppedAtMs: toNullableFiniteNumber(session.stoppedAtMs),
+      dawStoppedAtMs: toNullableFiniteNumber(session.dawStoppedAtMs),
+      expectedDurationSec: toNullableFiniteNumber(session.expectedDurationSec),
+      capturedAudioPaths: Array.isArray(session.capturedAudioPaths)
+        ? session.capturedAudioPaths.filter((p) => typeof p === 'string' && p.trim())
+        : [],
+      updatedAt: typeof session.updatedAt === 'string' ? session.updatedAt : new Date().toISOString(),
     };
   }
 
@@ -97,6 +137,12 @@ class ProjectStore {
     return {
       ...take,
       name: safeName,
+      sessionId: typeof take.sessionId === 'string' && take.sessionId.trim() ? take.sessionId.trim() : null,
+      proxyVideoPath: typeof take.proxyVideoPath === 'string' && take.proxyVideoPath.trim() ? take.proxyVideoPath : null,
+      proxyStatus: typeof take.proxyStatus === 'string' ? take.proxyStatus : 'none',
+      candidateRawAudioPaths: Array.isArray(take.candidateRawAudioPaths)
+        ? take.candidateRawAudioPaths.filter((p) => typeof p === 'string' && p.trim())
+        : [],
       alignment: {
         offsetMs: toFiniteNumber(align.offsetMs, 0),
         coarseOffsetMs: toFiniteNumber(align.coarseOffsetMs, 0),
@@ -105,6 +151,11 @@ class ProjectStore {
         confidence: toNullableFiniteNumber(align.confidence),
         zScore: toNullableFiniteNumber(align.zScore),
         ...(align.peakRatio !== undefined ? { peakRatio: toNullableFiniteNumber(align.peakRatio) } : {}),
+        ...(align.driftPpm !== undefined ? { driftPpm: toFiniteNumber(align.driftPpm, 0) } : {}),
+        ...(align.totalDriftMs !== undefined ? { totalDriftMs: toFiniteNumber(align.totalDriftMs, 0) } : {}),
+        ...(align.driftR2 !== undefined ? { driftR2: toNullableFiniteNumber(align.driftR2) } : {}),
+        ...(align.driftCompEnabled !== undefined ? { driftCompEnabled: Boolean(align.driftCompEnabled) } : {}),
+        ...(align.avStartSkewMs !== undefined ? { avStartSkewMs: toFiniteNumber(align.avStartSkewMs, 0) } : {}),
         method: typeof align.method === 'string' ? align.method : null,
         reliability: typeof align.reliability === 'string' ? align.reliability : null,
         locked: Boolean(align.locked),
@@ -163,6 +214,9 @@ class ProjectStore {
           settings: sanitizeLoadedSettings(parsed.settings, def.settings),
           activeTakeId: parsed.activeTakeId || null,
           takes: Array.isArray(parsed.takes) ? parsed.takes.map((t) => this._normalizeTake(t)) : [],
+          sessions: Array.isArray(parsed.sessions)
+            ? parsed.sessions.map((s) => this._normalizeSession(s)).filter(Boolean).slice(0, 100)
+            : [],
         };
       } catch {
         // Preserve corrupted sessions.json before falling back cleanly
@@ -250,8 +304,12 @@ class ProjectStore {
       updatedAt: now.toISOString(),
       videoPath: null,
       videoMeta: null,
+      proxyVideoPath: null,
+      proxyStatus: 'none',
+      sessionId: null,
       rawAudioPath: null,
       rawAudioMeta: null,
+      candidateRawAudioPaths: [],
       processedAudioPath: null,
       processedAudioMeta: null,
       // 'raw' | 'processed_pre_aligned' | 'processed_apply_offset'
@@ -263,6 +321,11 @@ class ProjectStore {
         postAlignNudgeMs: 0,
         confidence: null,
         zScore: null,
+        driftPpm: 0,
+        totalDriftMs: 0,
+        driftR2: null,
+        driftCompEnabled: false,
+        avStartSkewMs: 0,
         method: null,
         reliability: null,
         locked: false,
@@ -361,6 +424,40 @@ class ProjectStore {
     };
     this._commitState(nextState);
     return this.state.takes.find((t) => t.id === this.state.activeTakeId);
+  }
+
+  listSessions() {
+    return Array.isArray(this.state.sessions) ? this.state.sessions : [];
+  }
+
+  getSession(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) return null;
+    return this.listSessions().find((s) => s.sessionId === sessionId.trim()) || null;
+  }
+
+  upsertSession(session) {
+    const normalized = this._normalizeSession({
+      ...session,
+      updatedAt: new Date().toISOString(),
+    });
+    if (!normalized) {
+      throw createValidationError('无效的 RecordingSession 数据', 400);
+    }
+    const existing = this.listSessions();
+    const filtered = existing.filter((s) => s.sessionId !== normalized.sessionId);
+    const nextSessions = [normalized, ...filtered].slice(0, 100);
+    this._commitState({
+      ...this.state,
+      sessions: nextSessions,
+    });
+    return normalized;
+  }
+
+  updateSession(sessionId, updater) {
+    const cur = this.getSession(sessionId);
+    if (!cur) return null;
+    const next = typeof updater === 'function' ? updater(cur) : { ...cur, ...updater };
+    return this.upsertSession({ ...next, sessionId: cur.sessionId });
   }
 }
 
