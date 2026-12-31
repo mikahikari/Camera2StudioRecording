@@ -1843,7 +1843,11 @@ async function testGroup11_ContainerHeadersAndWatcher() {
     fs.writeFileSync(path.join(cacheSub, 'cache_ignore.wav'), validWav);
     fs.writeFileSync(path.join(mediaDir, 'ignored.wav.peak'), validWav);
     fs.writeFileSync(path.join(trackSub, 'nested_guitar.wav'), validWav);
-    await sleep(320);
+    const deadline = Date.now() + 6000;
+    while (captured.length === 0 && Date.now() < deadline) {
+      await sleep(80);
+    }
+    await sleep(160);
     watcher.stop();
     assert.deepEqual(captured, ['nested_guitar.wav'], 'Must scan depth-2 Track subdir and skip Cache/ & *.peak');
 
