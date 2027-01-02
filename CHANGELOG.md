@@ -2,6 +2,24 @@
 
 All notable changes to **Camera2StudioRecording** (formerly ToneSync Studio) will be documented in this file.
 
+## [0.0.5] - 2027-01-02
+
+### Changed
+- **桌面 UI 极简化，移除右侧「音频处理」面板（`#1`）**：
+  - 移除右侧检查器中的「音频处理」标签页及整套内置效果链控件，工作流精简为「采集与联动」「导出与回填」双标签，默认无损直通播放（`enabled: false`），音频精修直接交由 Studio Pro 8 / Studio One Pro 等 DAW 完成。
+  - 将低频高级项折叠至「高级 DAW 控制与热目录设置」「高级导出选项」折叠卡片，首屏聚焦 DAW 工程目录、视频上传目录、HTTPS 扫码与最近捕获录音。
+- **删除「原生 4K 相机（免证书）」分支，仅保留 HTTPS 网页同录（`#2`）**：
+  - 桌面端移除 HTTP/HTTPS 模式切换器，二维码与链接默认且固定展示 HTTPS 网页同录（保留本机 Root CA 信任引导卡片）。
+  - 移动端 `server/mobilePage.js` 移除原生相机标签页与 `<input type="file" capture>` 分支，仅保留 HTTPS 网页同录（4K30/1080p60、多镜头/变焦、Tally、蓝牙脚踏板、5s NG 重录、流式上传与断点续传）；纯 HTTP 访问自动展示极简 HTTPS 跳转页并保留 `GET /api/ca.cer` 证书下载。
+  - 修复摄像轨中途失效时 Tally/HID 停录可能被 `initWebCam()` 阻塞的边界问题。
+
+### Added
+- **自定义视频上传目录（`videoUploadDir`，`#3`）**：
+  - 桌面端「采集与联动」面板新增视频上传目录选择器（选择目录 / 打开目录），默认 `<baseDir>/uploads`，支持实时持久化与动态切换。
+  - `server/lanServer.js` 与 `server/uploadEngine.js` 新增 `setUploadsDir()` 动态生效于全部上传接口，并实现 Windows 跨盘 `EXDEV` 安全移动（目标盘临时文件拷贝 + 同卷原子重命名 + 清理源文件）。
+  - `server/security.js` 与 `electron/main.js` 强化目录白名单（拒绝空值/空字符/UNC/符号链接逃逸），同时兼容已切走的历史上传目录与默认目录回放/定位。
+- **回归测试**：新增 `tests/regression-v005.mjs` 全面覆盖 `#1`–`#3` 与跨盘 `EXDEV`、安全白名单和 HTTPS-only 移动端校验。
+
 ## [0.0.4] - 2026-12-31
 
 ### Added (P0 — Core Capture, DAW MIDI & Upload Engine)

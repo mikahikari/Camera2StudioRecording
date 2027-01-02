@@ -1,6 +1,6 @@
 {
   "name": "camera2studiorecording",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "author": "mikahikari",
   "description": "Windows 桌面电吉他音画同录与毫秒级自动对轨工作站（适配 Studio Pro 8 / Studio One Pro + iPhone）",
   "engines": {

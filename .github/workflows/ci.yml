@@ -51,6 +51,7 @@ jobs:
           node --check tests/regression-solver-4.mjs
           node --check tests/regression-solver-5.mjs
           node --check tests/regression-v004.mjs
+          node --check tests/regression-v005.mjs
 
       - name: Run end-to-end verification suite
         run: npm test
