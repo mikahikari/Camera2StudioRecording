@@ -265,6 +265,9 @@ function createMockEnvironment() {
     ['lblAudioInfo', 'span'],
     ['inpSongDir', 'input'],
     ['btnPickSongDir', 'button'],
+    ['inpVideoUploadDir', 'input'],
+    ['btnPickVideoUploadDir', 'button'],
+    ['btnOpenVideoUploadDir', 'button'],
     ['selRecHotkey', 'select'],
     ['selStopHotkey', 'select'],
     ['selCountdown', 'select'],
@@ -274,32 +277,6 @@ function createMockEnvironment() {
     ['selLanIp', 'select'],
     ['qrBox', 'div'],
     ['txtQrUrl', 'div'],
-    ['chkFxEnabled', 'input'],
-    ['fxNoticeProcessed', 'div'],
-    ['selReverbPreset', 'select'],
-    ['customIrRow', 'div'],
-    ['inpCustomIr', 'input'],
-    ['btnPickIr', 'button'],
-    ['rngReverbMix', 'input'],
-    ['valReverbMix', 'span'],
-    ['rngReverbDecay', 'input'],
-    ['valReverbDecay', 'span'],
-    ['rngPreDelay', 'input'],
-    ['valPreDelay', 'span'],
-    ['rngHp', 'input'],
-    ['valHp', 'span'],
-    ['rngLowEq', 'input'],
-    ['valLowEq', 'span'],
-    ['rngMidEq', 'input'],
-    ['valMidEq', 'span'],
-    ['rngHighEq', 'input'],
-    ['valHighEq', 'span'],
-    ['chkComp', 'input'],
-    ['chkNormLufs', 'input'],
-    ['rngGain', 'input'],
-    ['valGain', 'span'],
-    ['rngAmbient', 'input'],
-    ['valAmbient', 'span'],
     ['inpRoundTripDir', 'input'],
     ['btnOpenRoundTripDir', 'button'],
     ['inpExportDir', 'input'],
@@ -327,7 +304,6 @@ function createMockEnvironment() {
     ['vuFillL', 'div'],
     ['vuFillR', 'div'],
     ['pane-capture', 'div'],
-    ['pane-fx', 'div'],
     ['pane-export', 'div'],
   ];
   for (const [id, tag] of ids) register(id, tag);
@@ -340,17 +316,15 @@ function createMockEnvironment() {
     selAudioSource.appendChild(opt);
   }
 
-  // Selector groups
-  const tabBtns = ['capture', 'fx', 'export'].map((tab) => createMockElement('button', '', { dataset: { tab } }));
+  // Selector groups (streamlined 2-tab inspector, HTTPS-only QR without #qrModeSeg)
+  const tabBtns = ['capture', 'export'].map((tab) => createMockElement('button', '', { dataset: { tab } }));
   const monitorBtns = ['guitar', 'camera', 'both'].map((mode) => createMockElement('button', '', { dataset: { mode } }));
   const nudgeBtns = [-10, -1, 1, 10].map((delta) => createMockElement('button', '', { dataset: { delta: String(delta) } }));
-  const qrBtns = ['http', 'https'].map((qrmode) => createMockElement('button', '', { dataset: { qrmode } }));
   const exportModeBtns = ['copy', 'trim_encode'].map((exportmode) => createMockElement('button', '', { dataset: { exportmode } }));
 
   selectorMap.set('.tab-btn', tabBtns);
   selectorMap.set('#monitorModeSeg .seg-btn', monitorBtns);
   selectorMap.set('.btn-nudge', nudgeBtns);
-  selectorMap.set('#qrModeSeg .seg-btn', qrBtns);
   selectorMap.set('#exportModeSeg .seg-btn', exportModeBtns);
 
   const doc = {
@@ -507,6 +481,7 @@ function makeSnapshot(takes, activeTakeId, extra = {}) {
     settings: {
       studioOneSongDir: '',
       roundTripWatchDir: 'C:\\rt',
+      videoUploadDir: 'C:\\uploads',
       exportDir: 'C:\\exports',
       recordHotkey: 'numpad_multiply',
       stopHotkey: 'space',
@@ -521,10 +496,13 @@ function makeSnapshot(takes, activeTakeId, extra = {}) {
     lan: {
       ip: '192.168.1.10',
       connectedClients: 0,
+      mode: 'https',
       httpUrl: 'http://192.168.1.10:38470',
       httpsUrl: 'https://192.168.1.10:38471',
-      qrHttpSvg: '<svg/>',
-      qrHttpsSvg: '<svg/>',
+      targetUrl: 'https://192.168.1.10:38471',
+      qrSvg: '<svg id="https-qr"/>',
+      httpsQrSvg: '<svg id="https-qr"/>',
+      qrHttpsSvg: '<svg id="https-qr"/>',
       interfaces: [{ address: '192.168.1.10', name: 'Wi-Fi' }],
     },
     recentStudioOneFiles: [],
@@ -707,31 +685,42 @@ function testIssue1CiWorkflow() {
 // =========================================================================
 
 async function testIssue2FxMergeAndCrossTakeIsolation() {
-  console.log('[Issue #2.1] FX debounce merges dirty fields & prevents cross-take write on switch/delete');
+  console.log('[Issue #2.1] Streamlined 2-tab UI (no FX rack / no HTTP QR), bypass playback & videoUploadDir wiring');
   const env = createMockEnvironment();
   let takes = [makeTake('takeA', 'Take A'), makeTake('takeB', 'Take B')];
   let activeId = 'takeA';
-  const fxCalls = [];
+  let currentUploadDir = 'C:\\uploads';
   const callOrder = [];
+  const revealedPaths = [];
+
+  const snapWithSettings = () => {
+    const s = makeSnapshot(takes, activeId);
+    s.settings.videoUploadDir = currentUploadDir;
+    return s;
+  };
 
   const api = {
-    getBootstrap: async () => makeSnapshot(takes, activeId),
-    updateFx: async (takeId, fxPatch) => {
-      fxCalls.push({ takeId, fxPatch: { ...fxPatch } });
-      callOrder.push(`updateFx:${takeId}`);
-      takes = takes.map((t) => (t.id === takeId ? { ...t, fx: { ...t.fx, ...fxPatch } } : t));
-      return makeSnapshot(takes, activeId);
-    },
+    getBootstrap: async () => snapWithSettings(),
     selectTake: async (takeId) => {
       callOrder.push(`selectTake:${takeId}`);
       activeId = takeId;
-      return makeSnapshot(takes, activeId);
+      return snapWithSettings();
     },
     deleteTake: async (takeId) => {
       callOrder.push(`deleteTake:${takeId}`);
       takes = takes.filter((t) => t.id !== takeId);
       activeId = takes[0].id;
-      return makeSnapshot(takes, activeId);
+      return snapWithSettings();
+    },
+    pickDirectory: async () => 'D:\\StudioUploads',
+    updateSettings: async (patch) => {
+      callOrder.push(`updateSettings:${JSON.stringify(patch)}`);
+      if (patch.videoUploadDir) currentUploadDir = patch.videoUploadDir;
+      return snapWithSettings();
+    },
+    revealPath: async (p) => {
+      revealedPaths.push(p);
+      return true;
     },
     getWaveforms: async (takeId) => ({ takeId, videoWaveform: null, audioWaveform: null }),
     onEvent: () => () => {},
@@ -743,71 +732,35 @@ async function testIssue2FxMergeAndCrossTakeIsolation() {
     api,
     audioEngine: env.audioEngine,
     autoTick: false,
-    fxDebounceMs: 40,
   });
   await app.ready;
 
-  // Scenario A: multiple FX controls changed within 40ms window -> must merge all fields
-  env.byId.get('chkFxEnabled').onchange({ target: { checked: true } });
-  env.byId.get('rngReverbMix').oninput({ target: { value: '0.45' } });
-  env.byId.get('chkComp').onchange({ target: { checked: true } });
-  env.byId.get('chkNormLufs').onchange({ target: { checked: true } });
+  // Verify clean bypass playback, HTTPS-only QR rendering, and 2-tab switching without FX DOM elements
+  assert.equal(env.audioEngine.fx.enabled, false, 'Desktop playback must stay in clean lossless bypass');
+  assert.equal(env.byId.get('qrBox').innerHTML, '<svg id="https-qr"/>', 'QR box must render HTTPS SVG');
+  assert.equal(env.byId.get('txtQrUrl').textContent, 'https://192.168.1.10:38471', 'QR URL must be HTTPS');
+  assert.equal(env.byId.get('inpVideoUploadDir').value, 'C:\\uploads', 'Initial videoUploadDir must render');
 
-  await delay(80);
-  assert.equal(fxCalls.length, 1, 'Multiple FX updates within window must coalesce into 1 IPC call');
-  assert.equal(fxCalls[0].takeId, 'takeA');
-  assert.deepEqual(fxCalls[0].fxPatch, {
-    enabled: true,
-    reverbMix: 0.45,
-    compEnabled: true,
-    normalizeLufs: true,
-  });
-  assert.equal(env.byId.get('chkFxEnabled').checked, true);
-  assert.equal(Number(env.byId.get('rngReverbMix').value), 0.45);
-  assert.equal(env.audioEngine.fx.enabled, true);
-  assert.equal(env.audioEngine.fx.reverbMix, 0.45);
+  const tabs = env.doc.querySelectorAll('.tab-btn');
+  assert.equal(tabs.length, 2, 'Inspector must have exactly 2 tabs (capture & export)');
+  tabs[1].onclick();
+  assert.equal(env.byId.get('pane-capture').classList.contains('hidden'), true);
+  assert.equal(env.byId.get('pane-export').classList.contains('hidden'), false);
+  tabs[0].onclick();
+  assert.equal(env.byId.get('pane-capture').classList.contains('hidden'), false);
+  assert.equal(env.byId.get('pane-export').classList.contains('hidden'), true);
 
-  // Scenario B: modify FX on Take A, then switch to Take B before debounce fires -> flush to Take A, never write Take B!
-  fxCalls.length = 0;
-  callOrder.length = 0;
-  env.byId.get('rngReverbMix').oninput({ target: { value: '0.6' } });
+  // Pick & reveal custom videoUploadDir
+  await env.byId.get('btnPickVideoUploadDir').onclick();
+  assert.equal(env.byId.get('inpVideoUploadDir').value, 'D:\\StudioUploads');
+  await env.byId.get('btnOpenVideoUploadDir').onclick();
+  assert.deepEqual(revealedPaths, ['D:\\StudioUploads']);
+
+  // Take switching & deletion proceed cleanly with zero FX flush overhead
   await env.byId.get('takeSelect').onchange({ target: { value: 'takeB' } });
-  await delay(80);
-
-  assert.equal(fxCalls.length, 1);
-  assert.equal(fxCalls[0].takeId, 'takeA', 'Pending FX must flush to takeA, never takeB');
-  assert.deepEqual(fxCalls[0].fxPatch, { reverbMix: 0.6 });
-  assert.deepEqual(callOrder, ['updateFx:takeA', 'selectTake:takeB']);
-  assert.equal(takes.find((t) => t.id === 'takeB').fx.reverbMix, 0.22, 'Take B FX must remain untouched');
-
-  // Scenario C: modify FX on Take B, then delete Take B before debounce fires -> pending timer cancelled!
-  fxCalls.length = 0;
-  env.byId.get('rngGain').oninput({ target: { value: '4.5' } });
   await env.byId.get('btnDeleteTake').onclick();
-  await delay(80);
-  assert.equal(fxCalls.length, 0, 'Deleting take must cancel its pending FX debounce timer');
-
-  // Scenario D: in-flight updateFx returns while user already pushed a newer local edit -> newer local edit preserved!
-  const slowFx = deferred();
-  const origUpdateFx = api.updateFx;
-  api.updateFx = async (takeId, fxPatch) => {
-    fxCalls.push({ takeId, fxPatch: { ...fxPatch } });
-    if (fxCalls.length === 1) {
-      await slowFx.promise;
-    }
-    takes = takes.map((t) => (t.id === takeId ? { ...t, fx: { ...t.fx, ...fxPatch } } : t));
-    return makeSnapshot(takes, activeId);
-  };
-  env.byId.get('chkFxEnabled').onchange({ target: { checked: true } });
-  await delay(60); // first updateFx({ enabled: true }) is now in flight
-  env.byId.get('rngReverbMix').oninput({ target: { value: '0.55' } }); // newer local edit before #1 resolves
-  slowFx.resolve();
-  await delay(10);
-  assert.equal(Number(env.byId.get('rngReverbMix').value), 0.55, 'In-flight response must not snap back newer local slider edit');
-  await delay(60); // second flush commits reverbMix: 0.55
-  assert.equal(fxCalls.length, 2);
-  assert.deepEqual(fxCalls[1].fxPatch, { reverbMix: 0.55 });
-  api.updateFx = origUpdateFx;
+  assert.ok(callOrder.includes('selectTake:takeB'));
+  assert.ok(callOrder.includes('deleteTake:takeB'));
 
   app.destroy();
 }

@@ -186,20 +186,16 @@ export function initApp(deps = {}) {
   const doc = deps.document || document;
   const api = deps.api || createApiBridge(win);
   const autoTick = deps.autoTick !== undefined ? deps.autoTick : true;
-  const fxDebounceMs = deps.fxDebounceMs !== undefined ? deps.fxDebounceMs : 160;
   const $ = (id) => doc.getElementById(id);
 
   let state = null;
   let lastRenderedTakeId = null;
-  let qrMode = 'http';
   let exportVideoMode = 'copy';
   let toastTimer = null;
   let rafId = null;
   let destroyed = false;
 
   // Concurrency guards & pending queues
-  const pendingFxByTake = new Map(); // takeId -> { patch: Record<string, any>, timer: ReturnType<typeof setTimeout> | null }
-  let fxRequestSeq = 0;
   let mediaLoadSeq = 0;
   let latestAudioLoadDone = false;
   let alignmentReqSeq = 0;
@@ -445,8 +441,8 @@ export function initApp(deps = {}) {
     }
     waveformDeck.setOffsetMs(eff.offsetMs);
 
-    const fxToApply = eff.usingProcessed ? { enabled: false } : take.fx;
-    audioEngine.applyFx(fxToApply);
+    // Built-in desktop FX rack removed: keep clean lossless bypass during playback
+    audioEngine.applyFx({ enabled: false });
 
     const targetAudioUrl = eff.path ? mediaUrl(eff.path) : null;
     try {
@@ -566,6 +562,9 @@ export function initApp(deps = {}) {
 
     // 4. Studio One Capture & DAW Control Settings
     $('inpSongDir').value = settings.studioOneSongDir || '';
+    if ($('inpVideoUploadDir')) {
+      $('inpVideoUploadDir').value = settings.videoUploadDir || '';
+    }
     const hotkeyEntries = Object.entries(state.hotkeys || {}).map(([id, info]) => ({
       value: id,
       label: info.label,
@@ -630,16 +629,17 @@ export function initApp(deps = {}) {
       })),
       state.lan?.ip
     );
-    $('qrBox').innerHTML = qrMode === 'https' ? state.lan?.qrHttpsSvg || '' : state.lan?.qrHttpSvg || '';
-    $('txtQrUrl').textContent = qrMode === 'https' ? state.lan?.httpsUrl || '' : state.lan?.httpUrl || '';
+    $('qrBox').innerHTML = state.lan?.httpsQrSvg || state.lan?.qrHttpsSvg || state.lan?.qrSvg || '';
+    $('txtQrUrl').textContent = state.lan?.httpsUrl || state.lan?.targetUrl || '';
 
     if ($('portFallbackWarn')) {
       $('portFallbackWarn').classList.toggle('hidden', !state.lan?.portFallback);
     }
     if ($('txtMdnsUrl')) {
       const mdnsHost = state.lan?.mdnsHostname;
-      $('txtMdnsUrl').textContent = mdnsHost
-        ? `固定域名：http://${mdnsHost}:${state.lan?.httpPort}${state.lan?.mdnsActive ? ' (mDNS 已广播)' : ''}`
+      const mdnsPort = state.lan?.httpsPort || state.lan?.httpPort;
+      $('txtMdnsUrl').textContent = mdnsHost && mdnsPort
+        ? `固定域名：https://${mdnsHost}:${mdnsPort}${state.lan?.mdnsActive ? ' (mDNS 已广播)' : ''}`
         : '';
     }
     if ($('txtCaFingerprint')) {
@@ -692,50 +692,7 @@ export function initApp(deps = {}) {
       }
     }
 
-    // 6. Audio FX Panel
-    const fx = take.fx || {};
-    $('chkFxEnabled').checked = Boolean(fx.enabled);
-    $('fxNoticeProcessed').classList.toggle('hidden', !eff.usingProcessed);
-
-    const revSel = $('selReverbPreset');
-    if (revSel.options.length === 0) {
-      for (const p of state.reverbPresets || []) {
-        const opt = doc.createElement('option');
-        opt.value = p.id;
-        opt.textContent = p.label;
-        revSel.appendChild(opt);
-      }
-      const cust = doc.createElement('option');
-      cust.value = 'custom';
-      cust.textContent = '自定义卷积 IR (.wav)';
-      revSel.appendChild(cust);
-    }
-    revSel.value = fx.reverbPreset || 'plate';
-    $('customIrRow').classList.toggle('hidden', revSel.value !== 'custom');
-    $('inpCustomIr').value = fx.customIrPath || '';
-
-    $('rngReverbMix').value = fx.reverbMix ?? 0.22;
-    $('valReverbMix').textContent = `${Math.round((fx.reverbMix ?? 0.22) * 100)}%`;
-    $('rngReverbDecay').value = fx.reverbDecay ?? 1.8;
-    $('valReverbDecay').textContent = `${Number(fx.reverbDecay ?? 1.8).toFixed(1)} s`;
-    $('rngPreDelay').value = fx.preDelayMs ?? 14;
-    $('valPreDelay').textContent = `${Math.round(fx.preDelayMs ?? 14)} ms`;
-    $('rngHp').value = fx.highPassHz ?? 75;
-    $('valHp').textContent = `${Math.round(fx.highPassHz ?? 75)} Hz`;
-    $('rngLowEq').value = fx.lowGainDb ?? 0;
-    $('valLowEq').textContent = `${Number(fx.lowGainDb ?? 0).toFixed(1)} dB`;
-    $('rngMidEq').value = fx.midGainDb ?? 0;
-    $('valMidEq').textContent = `${Number(fx.midGainDb ?? 0).toFixed(1)} dB`;
-    $('rngHighEq').value = fx.highGainDb ?? 0;
-    $('valHighEq').textContent = `${Number(fx.highGainDb ?? 0).toFixed(1)} dB`;
-    $('chkComp').checked = Boolean(fx.compEnabled);
-    $('chkNormLufs').checked = Boolean(fx.normalizeLufs);
-    $('rngGain').value = fx.gainDb ?? 0;
-    $('valGain').textContent = `${Number(fx.gainDb ?? 0).toFixed(1)} dB`;
-    $('rngAmbient').value = fx.ambientBleedPct ?? 0;
-    $('valAmbient').textContent = `${Math.round(fx.ambientBleedPct ?? 0)}%`;
-
-    // 7. Export & Studio One Round-Trip Panel
+    // 6. Export & Studio One Round-Trip Panel
     $('inpRoundTripDir').value = settings.roundTripWatchDir || '';
     $('inpExportDir').value = settings.exportDir || '';
     if ($('selHdrPolicy')) $('selHdrPolicy').value = settings.hdrExportPolicy || 'auto';
@@ -784,71 +741,6 @@ export function initApp(deps = {}) {
     updateTimecodeUi();
   }
 
-  // --- FX Pending Merge Queue (per takeId) ---
-  function cancelPendingFx(takeId) {
-    const entry = pendingFxByTake.get(takeId);
-    if (!entry) return;
-    if (entry.timer) clearTimeout(entry.timer);
-    pendingFxByTake.delete(takeId);
-  }
-
-  async function flushPendingFx(targetTakeId = null) {
-    const ids = targetTakeId != null ? [targetTakeId] : Array.from(pendingFxByTake.keys());
-    for (const takeId of ids) {
-      const entry = pendingFxByTake.get(takeId);
-      if (!entry) continue;
-      if (entry.timer) {
-        clearTimeout(entry.timer);
-        entry.timer = null;
-      }
-      const mergedPatch = { ...entry.patch };
-      pendingFxByTake.delete(takeId);
-      if (Object.keys(mergedPatch).length === 0) continue;
-
-      const reqSeq = ++fxRequestSeq;
-      try {
-        const next = await api.updateFx(takeId, mergedPatch);
-        if (destroyed) return;
-        if (reqSeq !== fxRequestSeq) continue;
-        if (!state || takeId !== state.activeTakeId || next?.activeTakeId !== state.activeTakeId) {
-          continue;
-        }
-        const newerPending = pendingFxByTake.get(takeId);
-        if (newerPending && Object.keys(newerPending.patch).length > 0 && next.activeTake) {
-          next.activeTake.fx = { ...(next.activeTake.fx || {}), ...newerPending.patch };
-        }
-        renderAll(next, { reloadMedia: false });
-        const eff = getEffectiveAudio(state.activeTake);
-        if (!eff.usingProcessed) {
-          audioEngine.applyFx(state.activeTake.fx);
-        }
-      } catch (err) {
-        showToast(`保存音效参数失败：${err.message}`, 'err');
-      }
-    }
-  }
-
-  function pushFxPatch(patch) {
-    if (!state?.activeTake) return;
-    const takeId = state.activeTake.id;
-    state.activeTake.fx = { ...(state.activeTake.fx || {}), ...patch };
-    const eff = getEffectiveAudio(state.activeTake);
-    if (!eff.usingProcessed) {
-      audioEngine.applyFx(state.activeTake.fx);
-    }
-
-    let entry = pendingFxByTake.get(takeId);
-    if (!entry) {
-      entry = { patch: {}, timer: null };
-      pendingFxByTake.set(takeId, entry);
-    }
-    Object.assign(entry.patch, patch);
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = setTimeout(() => {
-      void flushPendingFx(takeId);
-    }, fxDebounceMs);
-  }
-
   // --- Wire UI Events ---
 
   // Inspector Tabs
@@ -856,8 +748,9 @@ export function initApp(deps = {}) {
     btn.onclick = () => {
       const tab = btn.dataset.tab;
       doc.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      ['capture', 'fx', 'export'].forEach((id) => {
-        $(`pane-${id}`).classList.toggle('hidden', id !== tab);
+      ['capture', 'export'].forEach((id) => {
+        const pane = $(`pane-${id}`);
+        if (pane) pane.classList.toggle('hidden', id !== tab);
       });
     };
   });
@@ -866,7 +759,6 @@ export function initApp(deps = {}) {
   $('takeSelect').onchange = async (e) => {
     const nextTakeId = e.target.value;
     try {
-      await flushPendingFx(state?.activeTakeId);
       const next = await api.selectTake(nextTakeId);
       renderAll(next, { reloadMedia: true, forceSyncInputs: true });
     } catch (err) {
@@ -875,7 +767,6 @@ export function initApp(deps = {}) {
   };
   $('btnNewTake').onclick = async () => {
     try {
-      await flushPendingFx(state?.activeTakeId);
       const next = await api.createTake();
       renderAll(next, { reloadMedia: true, forceSyncInputs: true });
       showToast(`已新建 ${next.activeTake.name}`);
@@ -886,7 +777,6 @@ export function initApp(deps = {}) {
   $('btnDeleteTake').onclick = async () => {
     if (!state?.activeTakeId) return;
     const deletingId = state.activeTakeId;
-    cancelPendingFx(deletingId);
     try {
       const next = await api.deleteTake(deletingId);
       renderAll(next, { reloadMedia: true, forceSyncInputs: true });
@@ -1246,7 +1136,7 @@ export function initApp(deps = {}) {
     }
   };
 
-  // Capture & Studio One Settings
+  // Capture, Upload Dir & Studio One Settings
   $('btnPickSongDir').onclick = async () => {
     try {
       const dir = await api.pickDirectory('选择 Studio Pro / Studio One 工程目录（或其 Media 目录）');
@@ -1258,6 +1148,33 @@ export function initApp(deps = {}) {
       showToast(`设置工程目录失败：${err.message}`, 'err');
     }
   };
+  if ($('btnPickVideoUploadDir')) {
+    $('btnPickVideoUploadDir').onclick = async () => {
+      try {
+        const dir = await api.pickDirectory('选择视频上传保存目录');
+        if (!dir) return;
+        const next = await api.updateSettings({ videoUploadDir: dir });
+        renderAll(next);
+        showToast('已更新视频上传保存目录');
+      } catch (err) {
+        showToast(`设置视频上传目录失败：${err.message}`, 'err');
+      }
+    };
+  }
+  if ($('btnOpenVideoUploadDir')) {
+    $('btnOpenVideoUploadDir').onclick = async () => {
+      try {
+        const dir = state?.settings?.videoUploadDir;
+        if (!dir) {
+          showToast('尚未配置视频上传目录', 'err');
+          return;
+        }
+        await api.revealPath(dir);
+      } catch (err) {
+        showToast(`打开视频上传目录失败：${err.message}`, 'err');
+      }
+    };
+  }
   $('selRecHotkey').onchange = async (e) => {
     try {
       renderAll(await api.updateSettings({ recordHotkey: e.target.value }));
@@ -1294,14 +1211,7 @@ export function initApp(deps = {}) {
     }
   };
 
-  // QR Mode & LAN IP
-  doc.querySelectorAll('#qrModeSeg .seg-btn').forEach((btn) => {
-    btn.onclick = () => {
-      qrMode = btn.dataset.qrmode;
-      doc.querySelectorAll('#qrModeSeg .seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      if (state) renderAll(state);
-    };
-  });
+  // LAN IP Selection (HTTPS WebCam Only)
   $('selLanIp').onchange = async (e) => {
     try {
       const next = await api.updateSettings({ preferredLanIp: e.target.value });
@@ -1526,81 +1436,6 @@ export function initApp(deps = {}) {
     };
   }
 
-  // Audio FX Live Controls
-  $('chkFxEnabled').onchange = (e) => pushFxPatch({ enabled: e.target.checked });
-  $('selReverbPreset').onchange = (e) => {
-    const preset = e.target.value;
-    $('customIrRow').classList.toggle('hidden', preset !== 'custom');
-    const found = (state?.reverbPresets || []).find((p) => p.id === preset);
-    const patch = { reverbPreset: preset };
-    if (found && found.decaySec > 0) {
-      patch.reverbDecay = found.decaySec;
-      patch.preDelayMs = found.preDelayMs;
-      $('rngReverbDecay').value = found.decaySec;
-      $('valReverbDecay').textContent = `${found.decaySec.toFixed(1)} s`;
-      $('rngPreDelay').value = found.preDelayMs;
-      $('valPreDelay').textContent = `${found.preDelayMs} ms`;
-    }
-    pushFxPatch(patch);
-  };
-  $('btnPickIr').onclick = async () => {
-    try {
-      const p = await api.pickFile('ir');
-      if (!p) return;
-      $('inpCustomIr').value = p;
-      pushFxPatch({ reverbPreset: 'custom', customIrPath: p });
-    } catch (err) {
-      showToast(`选择混响 IR 失败：${err.message}`, 'err');
-    }
-  };
-  $('rngReverbMix').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valReverbMix').textContent = `${Math.round(v * 100)}%`;
-    pushFxPatch({ reverbMix: v });
-  };
-  $('rngReverbDecay').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valReverbDecay').textContent = `${v.toFixed(1)} s`;
-    pushFxPatch({ reverbDecay: v });
-  };
-  $('rngPreDelay').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valPreDelay').textContent = `${Math.round(v)} ms`;
-    pushFxPatch({ preDelayMs: v });
-  };
-  $('rngHp').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valHp').textContent = `${Math.round(v)} Hz`;
-    pushFxPatch({ highPassHz: v });
-  };
-  $('rngLowEq').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valLowEq').textContent = `${v.toFixed(1)} dB`;
-    pushFxPatch({ lowGainDb: v });
-  };
-  $('rngMidEq').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valMidEq').textContent = `${v.toFixed(1)} dB`;
-    pushFxPatch({ midGainDb: v });
-  };
-  $('rngHighEq').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valHighEq').textContent = `${v.toFixed(1)} dB`;
-    pushFxPatch({ highGainDb: v });
-  };
-  $('chkComp').onchange = (e) => pushFxPatch({ compEnabled: e.target.checked });
-  $('chkNormLufs').onchange = (e) => pushFxPatch({ normalizeLufs: e.target.checked });
-  $('rngGain').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valGain').textContent = `${v.toFixed(1)} dB`;
-    pushFxPatch({ gainDb: v });
-  };
-  $('rngAmbient').oninput = (e) => {
-    const v = Number(e.target.value);
-    $('valAmbient').textContent = `${Math.round(v)}%`;
-    pushFxPatch({ ambientBleedPct: v });
-  };
-
   // Export & Studio One Round-Trip Controls
   doc.querySelectorAll('#exportModeSeg .seg-btn').forEach((btn) => {
     btn.onclick = () => {
@@ -1667,7 +1502,6 @@ export function initApp(deps = {}) {
     btn.disabled = true;
     btn.textContent = '正在生成 00:00 原生对齐分轨包...';
     try {
-      await flushPendingFx(state?.activeTakeId);
       const res = await api.exportAlignedStems(state.activeTakeId, { trimMode: exportVideoMode });
       renderAll(res.snapshot);
       const stemsNotice = res.bundle?.notice ? `（${res.bundle.notice}）` : '';
@@ -1720,19 +1554,18 @@ export function initApp(deps = {}) {
     $('exportProgressFill').style.width = '10%';
     $('exportProgressText').textContent = '10%';
     try {
-      await flushPendingFx(state?.activeTakeId);
       const res = await api.exportFinalVideo(state.activeTakeId, { videoMode: exportVideoMode });
       $('exportProgressFill').style.width = '100%';
       $('exportProgressText').textContent = '100%';
       renderAll(res.snapshot);
       const exportNotice = res.exportRecord?.notice ? `（${res.exportRecord.notice}）` : '';
-      showToast(`原生对齐成品 MP4 导出完成！${exportNotice}`);
+      showToast(`原生对齐成品视频导出完成！${exportNotice}`);
       await api.revealPath(res.exportRecord.outputPath);
     } catch (err) {
       showToast(err.message, 'err');
     } finally {
       btn.disabled = false;
-      btn.textContent = '一键导出原生对齐 MP4';
+      btn.textContent = '一键导出原生对齐成片';
       setTimeout(() => $('exportProgressWrap').classList.add('hidden'), 1400);
     }
   };
@@ -1855,10 +1688,6 @@ export function initApp(deps = {}) {
 
   function destroy() {
     destroyed = true;
-    for (const entry of pendingFxByTake.values()) {
-      if (entry.timer) clearTimeout(entry.timer);
-    }
-    pendingFxByTake.clear();
     clearTimeout(toastTimer);
     if (rafId != null && typeof win.cancelAnimationFrame === 'function') {
       win.cancelAnimationFrame(rafId);
@@ -1895,7 +1724,6 @@ export function initApp(deps = {}) {
     ready,
     destroy,
     getState: () => state,
-    flushPendingFx,
     loadMediaForActiveTake,
     renderAll,
     waveformDeck,

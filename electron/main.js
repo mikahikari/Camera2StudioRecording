@@ -57,10 +57,14 @@ function seedTrustedPathsFromCore() {
   const settings = state?.settings || {};
   recordTrustedDir(core.exportsDir);
   recordTrustedDir(core.uploadsDir);
+  if (typeof core.getVideoUploadDir === 'function') {
+    recordTrustedDir(core.getVideoUploadDir());
+  }
   recordTrustedDir(settings.exportDir);
   recordTrustedDir(settings.roundTripWatchDir);
   recordTrustedDir(settings.studioOneSongDir);
   recordTrustedDir(settings.videoImportWatchDir);
+  recordTrustedDir(settings.videoUploadDir);
   for (const take of state?.takes || []) {
     if (take?.fx?.customIrPath) {
       recordTrustedIrFile(take.fx.customIrPath);
@@ -192,7 +196,13 @@ function registerIpc() {
 
   handleTrustedIpc('tonesync:update-settings', async (_ev, patch) => {
     const cleanPatch = sanitizeSettingsPatch(patch);
-    for (const dirKey of ['studioOneSongDir', 'roundTripWatchDir', 'videoImportWatchDir', 'exportDir']) {
+    for (const dirKey of [
+      'studioOneSongDir',
+      'roundTripWatchDir',
+      'videoImportWatchDir',
+      'videoUploadDir',
+      'exportDir',
+    ]) {
       if (Object.prototype.hasOwnProperty.call(cleanPatch, dirKey)) {
         const nextDir = cleanPatch[dirKey];
         if (nextDir && !trustedDirs.has(normalizePathForCompare(nextDir))) {

@@ -76,6 +76,7 @@ class ProjectStore {
         studioOneSongDir: '',
         roundTripWatchDir: path.join(this.dataDir, 'roundtrip_in'),
         videoImportWatchDir: '',
+        videoUploadDir: path.join(this.dataDir, '..', 'uploads'),
         exportDir: path.join(this.dataDir, '..', 'exports'),
         recordHotkey: 'numpad_multiply',
         stopHotkey: 'space',
@@ -196,6 +197,7 @@ class ProjectStore {
       }
     };
     ensureOne(settings.roundTripWatchDir);
+    ensureOne(settings.videoUploadDir);
     ensureOne(settings.exportDir);
   }
 

@@ -88,7 +88,9 @@ class ToneSyncCore extends EventEmitter {
     super();
     this.baseDir = baseDir || path.join(__dirname, '..');
     this.dataDir = path.join(this.baseDir, 'data');
-    this.uploadsDir = path.join(this.baseDir, 'uploads');
+    this.defaultUploadsDir = path.resolve(path.join(this.baseDir, 'uploads'));
+    this.uploadsDir = this.defaultUploadsDir;
+    this.historicalUploadsDirs = new Set([this.defaultUploadsDir]);
     this.exportsDir = path.join(this.baseDir, 'exports');
     this.irCacheDir = path.join(this.dataDir, 'ir_cache');
     this.proxiesDir = path.join(this.dataDir, 'proxies');
@@ -96,11 +98,16 @@ class ToneSyncCore extends EventEmitter {
     this.certDir = path.join(this.dataDir, 'certs');
 
     fs.mkdirSync(this.dataDir, { recursive: true });
-    fs.mkdirSync(this.uploadsDir, { recursive: true });
+    fs.mkdirSync(this.defaultUploadsDir, { recursive: true });
     fs.mkdirSync(this.exportsDir, { recursive: true });
     fs.mkdirSync(this.irCacheDir, { recursive: true });
 
     this.store = new ProjectStore(this.dataDir);
+    const activeUploadDir = this.getVideoUploadDir();
+    this.uploadsDir = activeUploadDir;
+    this.historicalUploadsDirs.add(activeUploadDir);
+    fs.mkdirSync(activeUploadDir, { recursive: true });
+
     this.deviceTokens = new DeviceTokenStore(this.dataDir);
     this.watcher = new DirectoryAudioWatcher();
     this.videoWatcher = new DirectoryVideoWatcher();
@@ -113,7 +120,7 @@ class ToneSyncCore extends EventEmitter {
         : (httpPort !== 0 && Boolean(this.store.getState().settings.mdnsEnabled));
 
     this.lan = new LanCompanionServer({
-      uploadsDir: this.uploadsDir,
+      uploadsDir: activeUploadDir,
       stagingDir: this.stagingDir,
       certDir: this.certDir,
       httpPort,
@@ -160,6 +167,25 @@ class ToneSyncCore extends EventEmitter {
     this._isShuttingDown = false;
 
     this._wireEvents();
+  }
+
+  getVideoUploadDir() {
+    const configured = this.store?.getState?.()?.settings?.videoUploadDir;
+    const candidate =
+      typeof configured === 'string' && configured.trim()
+        ? configured.trim()
+        : this.defaultUploadsDir;
+    return path.resolve(candidate);
+  }
+
+  getKnownUploadDirs() {
+    const dirs = new Set([
+      this.defaultUploadsDir,
+      this.uploadsDir,
+      this.getVideoUploadDir(),
+      ...(this.historicalUploadsDirs ? Array.from(this.historicalUploadsDirs) : []),
+    ]);
+    return Array.from(dirs).filter(Boolean);
   }
 
   // Backward-compatible accessors (C12)
@@ -437,7 +463,11 @@ class ToneSyncCore extends EventEmitter {
       void this._maybeTriggerAutoAlign(take);
       return take;
     } catch (err) {
-      if (!attached && info?.path && isPathInsideDir(info.path, this.uploadsDir)) {
+      if (
+        !attached &&
+        info?.path &&
+        this.getKnownUploadDirs().some((dir) => isPathInsideDir(info.path, dir))
+      ) {
         await fs.promises.unlink(info.path).catch(() => {});
       }
       if (!this._isShuttingDown) {
@@ -812,8 +842,7 @@ class ToneSyncCore extends EventEmitter {
   async getFullSnapshot() {
     const state = this.store.getState();
     const activeTake = this.store.getActiveTake();
-    const qrHttp = await this.lan.getQrInfo('http');
-    const qrHttps = await this.lan.getQrInfo('https');
+    const qrHttps = await this.lan.getQrInfo();
     const recentStudioOneFiles = listRecentAudioFiles(state.settings.studioOneSongDir, 20);
     const recentRoundTripFiles = listRecentAudioFiles(state.settings.roundTripWatchDir, 20);
     const songDirConsistency = checkSongDirTitleConsistency(
@@ -834,7 +863,10 @@ class ToneSyncCore extends EventEmitter {
       deviceTokens: this.deviceTokens.listTokens(),
       lan: {
         ...this.lan.getUrls(),
-        qrHttpSvg: qrHttp.qrSvg,
+        mode: 'https',
+        targetUrl: qrHttps.targetUrl,
+        qrSvg: qrHttps.qrSvg,
+        httpsQrSvg: qrHttps.qrSvg,
         qrHttpsSvg: qrHttps.qrSvg,
       },
       recentStudioOneFiles,
@@ -848,6 +880,16 @@ class ToneSyncCore extends EventEmitter {
 
   async updateSettings(patch) {
     const settings = this.store.updateSettings(patch);
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'videoUploadDir')) {
+      const nextUploadDir = this.getVideoUploadDir();
+      fs.mkdirSync(nextUploadDir, { recursive: true });
+      if (this.uploadsDir) this.historicalUploadsDirs.add(path.resolve(this.uploadsDir));
+      this.historicalUploadsDirs.add(nextUploadDir);
+      this.uploadsDir = nextUploadDir;
+      if (this.lan && typeof this.lan.setUploadsDir === 'function') {
+        this.lan.setUploadsDir(nextUploadDir);
+      }
+    }
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'preferredLanIp')) {
       await this.lan.setPreferredIp(settings.preferredLanIp);
     }

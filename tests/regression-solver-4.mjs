@@ -132,43 +132,39 @@ function bootMobilePageSandbox(options = {}) {
     return el;
   }
 
-  // Register all elements referenced in mobilePage.js
+  // Register all elements referenced in HTTPS WebCam mobilePage.js
   [
     ['wsDot', []],
     ['wsText', []],
-    ['tabNative', ['active']],
-    ['tabWebCam', []],
-    ['panelNative', []],
-    ['panelUpload', []],
-    ['panelWebCam', ['hidden']],
-    ['remoteTimer', []],
-    ['btnRemoteToggle', []],
-    ['fileCapture', []],
-    ['fileLibrary', []],
-    ['btnShootNative', []],
-    ['btnPickLibrary', []],
-    ['uploadWrap', ['hidden']],
-    ['uploadBar', []],
-    ['uploadActionRow', ['hidden']],
-    ['btnRetryUpload', ['hidden']],
-    ['btnCancelUpload', ['hidden']],
-    ['uploadStatus', []],
-    ['httpsNotice', options.isHttps === false ? [] : ['hidden']],
-    ['webCamControls', options.isHttps === false ? ['hidden'] : []],
+    ['panelWebCam', []],
+    ['webCamControls', []],
     ['camPreview', []],
     ['btnStartCam', []],
     ['btnFlipCam', []],
     ['webCamTimer', []],
     ['btnSyncCamToggle', []],
+    ['webCamNgRow', ['hidden']],
+    ['btnWebCamNgRestart', []],
+    ['chkHidFootPedal', []],
+    ['btnOpenTally', []],
+    ['btnCloseTally', []],
+    ['tallyOverlay', ['hidden']],
+    ['tallyRecBadge', []],
+    ['tallyDawBadge', []],
+    ['tallyTimer', []],
+    ['btnTallyStop', []],
+    ['btnTallyNg', []],
     ['webCamUploadWrap', ['hidden']],
     ['webCamUploadBar', []],
     ['webCamActionRow', ['hidden']],
     ['btnWebCamRetryUpload', ['hidden']],
     ['btnWebCamCancelUpload', ['hidden']],
+    ['btnWebCamDownloadFallback', ['hidden']],
     ['webCamStatus', []],
     ['countdownOverlay', ['hidden']],
     ['countdownNum', []],
     ['countdownSub', []],
+    ['btnCancelCountdown', []],
   ].forEach(([id, cls]) => makeEl(id, cls));
 
   const docListeners = new Map();
@@ -1006,7 +1002,7 @@ async function testIssue14() {
 // ISSUE #15 REGRESSION TESTS (Live VM execution of mobilePage.js client script)
 // ============================================================================
 async function testIssue15() {
-  console.log('\n=== [Issue #15] Mobile AudioContext Gesture/Leak, WebCam MediaRecorder, Native Retry Cache ===');
+  console.log('\n=== [Issue #15] Mobile AudioContext Gesture/Leak, WebCam MediaRecorder & Upload Retry Cache ===');
 
   // 15.1 Singleton AudioContext, gesture unlock, zero leak across multiple countdowns, syncBeep flag
   const page = bootMobilePageSandbox({
@@ -1019,14 +1015,18 @@ async function testIssue15() {
     assert.ok(ws, 'Mobile page must connect WebSocket on boot');
     ws.openNow();
     assert.equal(ws.sent[0].type, 'hello');
+    assert.equal(ws.sent[0].mode, 'webcam', 'HTTPS-only companion must identify as webcam mode');
 
-    // User taps remote toggle -> synchronous AudioContext gesture unlock!
+    // User taps WebCam sync toggle -> synchronous AudioContext gesture unlock + initializes camera + sends start!
     assert.equal(page.audioStats.ctxCreated, 0, 'AudioContext should not be created before gesture');
-    page.elements.get('btnRemoteToggle').onclick();
+    await page.elements.get('btnSyncCamToggle').onclick();
     assert.equal(page.audioStats.ctxCreated, 1, 'Gesture click must create singleton AudioContext');
     assert.equal(page.audioStats.resumeCalls, 1, 'Gesture click must call ctx.resume()');
     assert.equal(page.audioStats.silentUnlockCalls, 1, 'Gesture click must play 1-sample silent unlock buffer');
-    assert.equal(ws.sent[1].type, 'mobile_request_start');
+    assert.ok(ws.sent.some((m) => m.type === 'mobile_request_start'), 'Gesture click must send mobile_request_start');
+
+    // Reset camStream to test countdown audio & cancellation without starting MediaRecorder yet
+    page.evalInPage('if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }');
 
     // Trigger sync_start with countdownSec=0, syncBeep=true -> MUST play 1 GO chirp!
     await ws.receiveJson({ type: 'sync_start', countdownSec: 0, syncBeep: true });
@@ -1057,13 +1057,13 @@ async function testIssue15() {
     await pendingStart;
     assert.equal(page.elements.get('countdownOverlay').classList.contains('hidden'), true, 'Countdown overlay dismissed immediately');
     assert.equal(page.evalInPage('isRemoteRecording'), false, 'Must remain false after sync_stop cancels countdown');
-    assert.equal(page.elements.get('remoteTimer').classList.contains('recording'), false);
+    assert.equal(page.elements.get('webCamTimer').classList.contains('recording'), false);
     assert.equal(page.recorderInstances.length, 0, 'Must NOT start WebCam recorder after cancelled countdown');
 
     // 15.2b Reconnect state_sync & wakeup ping/pong
     await ws.receiveJson({ type: 'state_sync', isRecording: true, startedAt: Date.now() - 4500, serverTimeMs: Date.now() });
     assert.equal(page.evalInPage('isRemoteRecording'), true);
-    assert.equal(page.elements.get('remoteTimer').classList.contains('recording'), true);
+    assert.equal(page.elements.get('webCamTimer').classList.contains('recording'), true);
     page.doc.visibilityState = 'visible';
     page.doc.dispatch('visibilitychange');
     assert.equal(ws.sent[ws.sent.length - 1].type, 'ping', 'Wakeup must actively ping open WS');
@@ -1071,13 +1071,12 @@ async function testIssue15() {
     assert.equal(ws.sent[ws.sent.length - 1].type, 'hello', 'Pong response must request state_sync via hello');
     await ws.receiveJson({ type: 'state_sync', isRecording: false });
     assert.equal(page.evalInPage('isRemoteRecording'), false);
+    assert.equal(page.elements.get('webCamTimer').classList.contains('recording'), false, 'state_sync idle must stop webcam timer');
     console.log('  [15.2] Mobile countdown cancel race, state_sync, & wakeup probe verified');
 
     // 15.3 WebCam init, raw guitar audio constraints, preview.play(), flip guard, failed init camStream=null
-    page.elements.get('tabWebCam').onclick();
-    assert.equal(page.elements.get('panelUpload').classList.contains('hidden'), true);
     assert.equal(page.elements.get('panelWebCam').classList.contains('hidden'), false);
-
+    const playCallsBefore = page.elements.get('camPreview').playCalls;
     const okCam = await page.evalInPage('initWebCam()');
     assert.equal(okCam, true);
     const lastConstraints = page.mediaCalls[page.mediaCalls.length - 1];
@@ -1086,33 +1085,31 @@ async function testIssue15() {
       { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       'WebCam audio constraints must disable speech DSP for guitar alignment'
     );
-    assert.equal(page.elements.get('camPreview').playCalls, 1, 'Must call camPreview.play() after setting srcObject');
+    assert.equal(page.elements.get('camPreview').playCalls, playCallsBefore + 1, 'Must call camPreview.play() after setting srcObject');
 
-    // Start recording simultaneously via sync_start -> verifies dual independent clocks & flip blocked!
+    // Start recording simultaneously via sync_start -> verifies clock & flip blocked!
+    const activeStream = page.createdStreams[page.createdStreams.length - 1];
     await ws.receiveJson({ type: 'sync_start', countdownSec: 0, syncBeep: false });
     assert.equal(page.recorderInstances.length, 1);
     assert.equal(page.recorderInstances[0].state, 'recording');
-    assert.equal(page.elements.get('remoteTimer').classList.contains('recording'), true);
     assert.equal(page.elements.get('webCamTimer').classList.contains('recording'), true);
-    const remoteHandle = page.evalInPage('clocks.remote.handle');
     const webcamHandle = page.evalInPage('clocks.webcam.handle');
-    assert.ok(remoteHandle && webcamHandle && remoteHandle !== webcamHandle, 'Remote and WebCam timers must have independent handles');
+    assert.ok(webcamHandle, 'WebCam timer handle must be active');
 
     // Attempt camera flip during active recording -> MUST be blocked without stopping active tracks!
     await page.elements.get('btnFlipCam').onclick();
-    assert.equal(page.createdStreams[0].tracks[0].readyState, 'live', 'Flip during recording must NOT kill live tracks');
+    assert.equal(activeStream.tracks[0].readyState, 'live', 'Flip during recording must NOT kill live tracks');
     assert.equal(page.recorderInstances[0].state, 'recording');
 
     // Push chunk and stop -> tests chosen === '' defaulting to .mp4 (NOT .webm!) + WebCam progress bar visible!
     page.recorderInstances[0].pushChunk(8192, '');
     await ws.receiveJson({ type: 'sync_stop' });
-    assert.equal(page.elements.get('remoteTimer').classList.contains('recording'), false);
     assert.equal(page.elements.get('webCamTimer').classList.contains('recording'), false);
     assert.equal(page.xhrInstances.length, 1);
     const uploadedEntry = page.xhrInstances[0].body.entries[0];
     assert.ok(uploadedEntry.filename.endsWith('.mp4'), `When chosen === '', default iOS MP4 must use .mp4 ext, got ${uploadedEntry.filename}`);
     assert.equal(uploadedEntry.value.type, 'video/mp4');
-    // WebCam upload progress bar must be visible inside #panelWebCam (not hidden #panelUpload!)
+    // WebCam upload progress bar must be visible inside #panelWebCam
     assert.equal(page.elements.get('webCamUploadWrap').classList.contains('hidden'), false, 'WebCam progress bar must be visible');
     page.xhrInstances[0].emitProgress(4096, 8192);
     assert.equal(page.elements.get('webCamUploadBar').style.width, '50%');
@@ -1133,67 +1130,63 @@ async function testIssue15() {
     const failCam = await page.evalInPage('initWebCam()');
     assert.equal(failCam, false);
     assert.equal(page.evalInPage('camStream'), null, 'Failed initWebCam() must reset camStream to null');
-    assert.equal(page.createdStreams[0].tracks[0].readyState, 'ended', 'Old stream tracks must be stopped');
+    assert.equal(activeStream.tracks[0].readyState, 'ended', 'Old stream tracks must be stopped');
     // Clicking btnSyncCamToggle with failed initWebCam must NOT feed dead stream into MediaRecorder
     const recCountBefore = page.recorderInstances.length;
     await page.elements.get('btnSyncCamToggle').onclick();
     assert.equal(page.recorderInstances.length, recCountBefore, 'Must not construct MediaRecorder with dead/null camStream');
-    console.log('  [15.3] WebCam MediaRecorder mime/ext, raw audio constraints, flip guard, dual clocks, & progress bar verified');
+    console.log('  [15.3] WebCam MediaRecorder mime/ext, raw audio constraints, flip guard, timer, & progress bar verified');
 
-    // 15.4 Native capture anti-loss retry cache, concurrency lock, cancel, & timeout
-    page.elements.get('tabNative').onclick();
-    const nativeFile = new page.MockFile([Buffer.alloc(1024 * 1024)], 'IMG_4K_GUITAR.MOV', { type: 'video/quicktime' });
-    const fileInput = page.elements.get('fileCapture');
-    fileInput.value = 'C:\\fakepath\\IMG_4K_GUITAR.MOV';
-    fileInput.files = [nativeFile];
-    fileInput.onchange({ target: fileInput });
+    // 15.4 WebCam fallback upload anti-loss retry cache, concurrency lock, cancel, & timeout
+    const fallbackFile = new page.MockFile([Buffer.alloc(1024 * 1024)], 'iphone_sync_fallback.mp4', { type: 'video/mp4' });
+    const startedUp = page.evalInPage('uploadVideoFile')(fallbackFile);
+    assert.equal(startedUp, true, 'WebCam fallback upload must start cleanly');
 
-    assert.equal(fileInput.value, '', 'Input value cleared cleanly');
     const xhrStartCount = page.xhrInstances.length;
     const xhr1 = page.xhrInstances[xhrStartCount - 1];
     assert.ok(xhr1.timeout >= 60000, 'Upload XHR must configure non-zero timeout');
-    assert.equal(page.elements.get('btnCancelUpload').classList.contains('hidden'), false, 'Cancel button visible during upload');
+    assert.equal(page.elements.get('btnWebCamCancelUpload').classList.contains('hidden'), false, 'Cancel button visible during upload');
 
     // Concurrent upload attempt while uploading must be blocked by isUploading lock
-    const secondFile = new page.MockFile([Buffer.alloc(2048)], 'SECOND.MOV', { type: 'video/quicktime' });
-    const blocked = page.evalInPage('uploadVideoFile')(secondFile, 'native');
+    const secondFile = new page.MockFile([Buffer.alloc(2048)], 'SECOND.mp4', { type: 'video/mp4' });
+    const blocked = page.evalInPage('uploadVideoFile')(secondFile);
     assert.equal(blocked, false, 'Concurrent upload must be rejected while upload is in flight');
     assert.equal(page.xhrInstances.length, xhrStartCount, 'No concurrent XHR should be spawned');
 
     // Network error -> file retained in memory, retry button visible!
     xhr1.emitError();
-    assert.equal(page.elements.get('btnRetryUpload').classList.contains('hidden'), false, 'Retry button must appear after network error');
-    assert.equal(page.evalInPage('lastUploadFile === null'), false, 'Failed native capture File must be retained in cache');
+    assert.equal(page.elements.get('btnWebCamRetryUpload').classList.contains('hidden'), false, 'Retry button must appear after network error');
+    assert.equal(page.evalInPage('lastUploadFile === null'), false, 'Failed fallback File must be retained in cache');
 
     // Retry #1 -> simulate HTTP 422 error -> still retained!
-    page.elements.get('btnRetryUpload').onclick();
+    page.elements.get('btnWebCamRetryUpload').onclick();
     assert.equal(page.xhrInstances.length, xhrStartCount + 1);
     const xhr2 = page.xhrInstances[page.xhrInstances.length - 1];
-    assert.equal(xhr2.body.entries[0].value, nativeFile, 'Retry must re-send exact cached native File');
+    assert.equal(xhr2.body.entries[0].value, fallbackFile, 'Retry must re-send exact cached File');
     xhr2.emitLoad(422, JSON.stringify({ ok: false, error: '损坏的视频' }));
-    assert.equal(page.elements.get('btnRetryUpload').classList.contains('hidden'), false, 'Retry button must stay visible on HTTP 422');
-    assert.ok(page.elements.get('uploadStatus').textContent.includes('损坏的视频'));
+    assert.equal(page.elements.get('btnWebCamRetryUpload').classList.contains('hidden'), false, 'Retry button must stay visible on HTTP 422');
+    assert.ok(page.elements.get('webCamStatus').textContent.includes('损坏的视频'));
 
     // Retry #2 -> test cancel button (abort) -> still retained!
-    page.elements.get('btnRetryUpload').onclick();
+    page.elements.get('btnWebCamRetryUpload').onclick();
     const xhr3 = page.xhrInstances[page.xhrInstances.length - 1];
-    page.elements.get('btnCancelUpload').onclick();
+    page.elements.get('btnWebCamCancelUpload').onclick();
     assert.equal(xhr3.aborted, true, 'Cancel button must abort active XHR');
-    assert.equal(page.elements.get('btnRetryUpload').classList.contains('hidden'), false, 'Aborted upload must still allow retry');
+    assert.equal(page.elements.get('btnWebCamRetryUpload').classList.contains('hidden'), false, 'Aborted upload must still allow retry');
 
     // Retry #3 -> simulate timeout -> still retained!
-    page.elements.get('btnRetryUpload').onclick();
+    page.elements.get('btnWebCamRetryUpload').onclick();
     const xhr4 = page.xhrInstances[page.xhrInstances.length - 1];
     xhr4.emitTimeout();
-    assert.equal(page.elements.get('btnRetryUpload').classList.contains('hidden'), false, 'Timed-out upload must still allow retry');
+    assert.equal(page.elements.get('btnWebCamRetryUpload').classList.contains('hidden'), false, 'Timed-out upload must still allow retry');
 
     // Retry #4 -> succeeds (HTTP 200) -> cache cleared & retry button hidden!
-    page.elements.get('btnRetryUpload').onclick();
+    page.elements.get('btnWebCamRetryUpload').onclick();
     const xhr5 = page.xhrInstances[page.xhrInstances.length - 1];
     xhr5.emitLoad(200, JSON.stringify({ ok: true }));
-    assert.equal(page.elements.get('btnRetryUpload').classList.contains('hidden'), true, 'Retry button hides after successful upload');
+    assert.equal(page.elements.get('btnWebCamRetryUpload').classList.contains('hidden'), true, 'Retry button hides after successful upload');
     assert.equal(page.evalInPage('lastUploadFile'), null, 'Cached file released after successful upload');
-    console.log('  [15.4] Native capture retry cache, concurrency lock, cancel, timeout, & recovery verified');
+    console.log('  [15.4] WebCam fallback retry cache, concurrency lock, cancel, timeout, & recovery verified');
   } finally {
     page.cleanup();
   }

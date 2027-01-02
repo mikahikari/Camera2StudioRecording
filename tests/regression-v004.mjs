@@ -228,17 +228,11 @@ function bootEnhancedMobileSandbox({ supportedMimes = [], fetchHandler = null } 
   }
 
   [
-    ['wsDot', []], ['wsText', []], ['tabNative', ['active']], ['tabWebCam', []],
-    ['panelNative', []], ['panelUpload', []], ['panelWebCam', ['hidden']],
-    ['remoteTimer', []], ['btnRemoteToggle', []], ['ngActionRow', ['hidden']], ['btnNgDiscardRestart', []],
+    ['wsDot', []], ['wsText', []], ['panelWebCam', []],
     ['chkHidFootPedal', []], ['btnOpenTally', []], ['btnCloseTally', []],
     ['tallyOverlay', ['hidden']], ['tallyRecBadge', []], ['tallyDawBadge', []],
     ['tallyTimer', []], ['btnTallyStop', []], ['btnTallyNg', []],
-    ['fileCapture', []], ['fileLibrary', []], ['fileRawFiles', []],
-    ['btnShootNative', []], ['btnPickLibrary', []], ['btnPickRawFiles', []],
-    ['uploadWrap', ['hidden']], ['uploadBar', []], ['uploadActionRow', ['hidden']],
-    ['btnRetryUpload', ['hidden']], ['btnCancelUpload', ['hidden']], ['uploadStatus', []],
-    ['httpsNotice', ['hidden']], ['webCamControls', []], ['camPreview', []],
+    ['webCamControls', []], ['camPreview', []],
     ['camActualInfo', []], ['camMeterFill', []], ['camClipBadge', ['hidden']],
     ['selCamPreset', []], ['selCamLens', ['hidden']], ['camZoomRow', ['hidden']],
     ['rngCamZoom', []], ['valCamZoom', []], ['chkCamHevc', []],
@@ -813,7 +807,6 @@ async function testGroup3_MobileWebCam4K() {
 
   try {
     sb.wsInstances[0].openNow();
-    sb.elements.get('tabWebCam').onclick();
 
     // 4K30 preset negotiation + 48kHz audio constraint when getSupportedConstraints().sampleRate === true
     sb.elements.get('selCamPreset').value = '4k30';
@@ -1561,8 +1554,9 @@ async function testGroup9_HandsFreeTallyAndSafeNg() {
     const ws = sb.wsInstances[0];
     ws.openNow();
 
-    // Bluetooth HID PageDown starts recording; Escape triggers NG restart
+    // Bluetooth HID PageDown starts recording (wakes webcam if needed); Escape triggers NG restart
     sb.doc.dispatch('keydown', { code: 'PageDown', target: { tagName: 'BODY' }, preventDefault() {} });
+    await sleep(20);
     assert.equal(ws.sent[ws.sent.length - 1].type, 'mobile_request_start');
 
     // Full-screen Tally overlay toggles cleanly
@@ -1576,13 +1570,15 @@ async function testGroup9_HandsFreeTallyAndSafeNg() {
     assert.equal(ws.sent[ws.sent.length - 1].type, 'mobile_request_discard_restart');
 
     // AnalyserNode MUST NEVER connect to ctx.destination, and rebuilding stream MUST disconnect previous source!
+    const createdBefore = sb.stats.streamSourceCreated;
+    const discBefore = sb.stats.streamSourceDisconnected;
     await sb.evalInPage('initWebCam()');
-    assert.equal(sb.stats.streamSourceCreated, 1);
+    assert.equal(sb.stats.streamSourceCreated, createdBefore + 1);
     assert.equal(sb.stats.analyserConnectedToDest, false, 'AnalyserNode must NEVER connect to ctx.destination');
     assert.equal(sb.stats.streamSourceConnectedToDest, false, 'MediaStreamAudioSourceNode must NEVER connect to ctx.destination');
     await sb.evalInPage('initWebCam()');
-    assert.equal(sb.stats.streamSourceCreated, 2);
-    assert.equal(sb.stats.streamSourceDisconnected, 1, 'Previous MediaStreamAudioSourceNode must be disconnected before rebuild');
+    assert.equal(sb.stats.streamSourceCreated, createdBefore + 2);
+    assert.equal(sb.stats.streamSourceDisconnected, discBefore + (createdBefore > 0 ? 2 : 1), 'Previous MediaStreamAudioSourceNode must be disconnected before rebuild');
 
     // D4 adversarial: Normal synced WebCam stop MUST send PUT ...&endOfStream=1 WITHOUT calling POST /complete immediately
     sb.stats.fetchCalls.length = 0;
@@ -1949,8 +1945,11 @@ async function main() {
   await testGroup11_ContainerHeadersAndWatcher();
   await testGroup12_ExternalCameraAndRfc();
 
+  const { runV005Regressions } = await import('./regression-v005.mjs');
+  await runV005Regressions();
+
   console.log('\n============================================================');
-  console.log('ALL 12 v0.0.4 REGRESSION TEST GROUPS (#16–#27) PASSED 100%!');
+  console.log('ALL 12 v0.0.4 + v0.0.5 (#1/#2/#3) REGRESSION GROUPS PASSED 100%!');
   console.log('============================================================\n');
 }
 

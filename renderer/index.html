@@ -49,7 +49,7 @@
             <div class="proxy-badge hidden" id="proxyBadge">代理预览中 · 导出仍使用 4K 原片</div>
             <div class="video-empty" id="videoEmpty">
               <h2>拖入 iPhone 视频与 Studio Pro / Studio One 音频即可开始对轨</h2>
-              <p>也可在右侧「采集与联动」扫码传回 iPhone 4K 原片，或选择 Studio Pro / Studio One 工程目录自动抓取录音 WAV。</p>
+              <p>也可在右侧「采集与联动」通过 HTTPS 网页同录扫码连拍并自动回传 iPhone 视频，或选择 Studio Pro / Studio One 工程目录自动抓取录音 WAV。</p>
               <div class="empty-actions">
                 <button id="btnEmptyPickVideo" class="btn-primary" type="button">导入 iPhone 视频</button>
                 <button id="btnEmptyPickAudio" class="btn-subtle" type="button">导入吉他干声音频</button>
@@ -150,19 +150,21 @@
         </div>
       </section>
 
-      <!-- Right Inspector Dock: Segmented 3-Step Workflow -->
+      <!-- Right Inspector Dock: Streamlined 2-Step Workflow -->
       <aside class="inspector-column">
         <nav class="inspector-tabs" role="tablist" aria-label="工作流面板">
           <button class="tab-btn active" data-tab="capture" type="button" role="tab">采集与联动</button>
-          <button class="tab-btn" data-tab="fx" type="button" role="tab">音频处理</button>
           <button class="tab-btn" data-tab="export" type="button" role="tab">导出与回填</button>
         </nav>
 
-        <!-- TAB 1: Capture, Studio One Watch & iPhone LAN Pairing -->
+        <!-- TAB 1: Capture, Studio One Watch & iPhone HTTPS WebCam Pairing -->
         <div class="inspector-pane" id="pane-capture">
           <div class="rack-section">
-            <h3>Studio Pro / Studio One 工程监听与控制</h3>
-            <p class="section-desc">选择当前 Studio Pro（含 Studio Pro 8）或 Studio One 工程目录（或其 Media 文件夹），停录后自动捕获最新无损电吉他 WAV。</p>
+            <h3>工程与上传目录</h3>
+            <label class="field">
+              <span>Studio Pro / Studio One 工程目录</span>
+            </label>
+            <p class="section-desc">选择当前 Studio Pro（含 Studio Pro 8）或 Studio One 工程目录（或其 Media 文件夹），停录后自动捕获最新无损 WAV。</p>
             <div class="inline-warn hidden" id="songDirWarnBanner">
               <span id="txtSongDirWarn"></span>
               <button id="btnFixSongDir" class="btn-link" type="button">重新选择</button>
@@ -172,93 +174,23 @@
               <button id="btnPickSongDir" class="btn-subtle" type="button">选择目录</button>
             </div>
 
-            <div class="form-grid-2">
-              <label class="field">
-                <span>DAW 控制通道</span>
-                <select id="selDawControlMode">
-                  <option value="auto">自动（MCU MIDI 优先，无则降级快捷键）</option>
-                  <option value="mcu_midi">仅 MCU MIDI 双向控制（推荐）</option>
-                  <option value="win32_hotkey">仅 Win32 前台快捷键</option>
-                </select>
-              </label>
-              <div class="field">
-                <span>MCU MIDI 状态</span>
-                <div class="inline-meta-row">
-                  <span id="txtMcuLedStatus" class="hint-text">未连接</span>
-                  <button id="btnRefreshMidiPorts" class="btn-link" type="button">刷新端口</button>
-                </div>
-              </div>
-            </div>
-            <div class="form-grid-2">
-              <label class="field">
-                <span>MCU MIDI 输出端口 (发送指令)</span>
-                <select id="selMidiOutPort"><option value="">未选择</option></select>
-              </label>
-              <label class="field">
-                <span>MCU MIDI 输入端口 (LED 回传)</span>
-                <select id="selMidiInPort"><option value="">未选择</option></select>
-              </label>
-            </div>
-
-            <div class="form-grid-2">
-              <label class="field">
-                <span>录音快捷键</span>
-                <select id="selRecHotkey"></select>
-              </label>
-              <label class="field">
-                <span>停止快捷键</span>
-                <select id="selStopHotkey"></select>
-              </label>
-            </div>
-            <div class="inline-warn hidden" id="spaceHotkeyWarn">
-              <span>当前停止键为 Space（切换键），重复触发可能导致误播；推荐改为确定性停止「小键盘 0」。</span>
-              <button id="btnSwitchNumpad0" class="btn-link" type="button">一键切换为小键盘 0</button>
-            </div>
-            <div class="form-grid-2">
-              <label class="field">
-                <span>开录倒计时（秒）</span>
-                <select id="selCountdown">
-                  <option value="0">无倒计时</option>
-                  <option value="3">3 秒同步脉冲</option>
-                  <option value="5">5 秒同步脉冲</option>
-                </select>
-              </label>
-              <label class="check-field">
-                <input id="chkSyncBeep" type="checkbox" />
-                <span>播放同步提示音</span>
-              </label>
-            </div>
-
             <div class="sub-divider"></div>
             <label class="field">
-              <span>本地视频热目录（可选：USB / SSD / iCloud 拷贝后自动入库配对）</span>
+              <span>视频上传目录</span>
             </label>
+            <p class="section-desc">iPhone 网页同录回传的视频文件将自动保存至此目录。</p>
             <div class="path-row">
-              <input id="inpVideoWatchDir" type="text" readonly placeholder="未配置视频热目录" />
-              <button id="btnPickVideoWatchDir" class="btn-subtle" type="button">选择</button>
-              <button id="btnClearVideoWatchDir" class="btn-link" type="button">清除</button>
-            </div>
-
-            <div class="recent-list-block">
-              <div class="recent-header">
-                <span>最近捕获的 DAW 录音</span>
-                <button id="btnRefreshFiles" class="btn-link" type="button">刷新</button>
-              </div>
-              <div class="recent-list" id="recentAudioList"></div>
+              <input id="inpVideoUploadDir" type="text" readonly placeholder="默认使用应用 uploads 目录" />
+              <button id="btnPickVideoUploadDir" class="btn-subtle" type="button">选择目录</button>
+              <button id="btnOpenVideoUploadDir" class="btn-subtle" type="button">打开</button>
             </div>
           </div>
 
           <div class="rack-section">
-            <h3>iPhone 局域网扫码联动</h3>
-            <p class="section-desc">确保 iPhone 与电脑在同一 Wi-Fi，用系统相机扫码即可远程控制 Studio Pro / Studio One 录音并高速回传 4K 原片。</p>
+            <h3>iPhone 网页同录 (HTTPS) 扫码联动</h3>
+            <p class="section-desc">确保 iPhone 与电脑在同一 Wi-Fi，用系统相机扫描下方 HTTPS 二维码进入网页同录，远程控制 Studio Pro / Studio One 录音并自动回传视频。</p>
             <div class="inline-warn hidden" id="portFallbackWarn">
               <span>默认局域网端口已被占用，已自动切换至随机端口（Apple 快捷指令需同步更新端口）。</span>
-            </div>
-            <div class="qr-mode-row">
-              <div class="segmented" id="qrModeSeg">
-                <button class="seg-btn active" data-qrmode="http" type="button">原生 4K 相机（免证书）</button>
-                <button class="seg-btn" data-qrmode="https" type="button">网页同录 (HTTPS)</button>
-              </div>
             </div>
             <div class="qr-stage">
               <div class="qr-box" id="qrBox"></div>
@@ -276,11 +208,93 @@
             </div>
 
             <details class="fold-card" id="caGuideCard">
-              <summary>本机 Root CA 信任引导（可选 · 永久消除 Safari HTTPS 警告）</summary>
+              <summary>本机 Root CA 信任引导（推荐 · 消除 Safari HTTPS 警告）</summary>
               <div class="fold-body">
-                <p class="hint-text">在手机端扫码页底部下载本机 Root CA 并在 iOS「VPN 与设备管理」→「证书信任设置」启用后，所有局域网 HTTPS 连接均自动受信任。</p>
+                <p class="hint-text">在手机端引导页或网页同录底部下载本机 Root CA，并在 iOS「VPN 与设备管理」→「证书信任设置」启用后，局域网 HTTPS 网页同录将自动受信任。</p>
                 <div class="mono-line" id="txtCaFingerprint">SHA-256: -</div>
                 <button id="btnResetLocalCa" class="btn-subtle btn-compact" type="button">一键重置本机 Root CA</button>
+              </div>
+            </details>
+          </div>
+
+          <div class="rack-section">
+            <div class="recent-list-block">
+              <div class="recent-header">
+                <span>最近捕获的 DAW 录音</span>
+                <button id="btnRefreshFiles" class="btn-link" type="button">刷新</button>
+              </div>
+              <div class="recent-list" id="recentAudioList"></div>
+            </div>
+
+            <details class="fold-card" id="advancedDawCard">
+              <summary>高级 DAW 控制与热目录设置</summary>
+              <div class="fold-body">
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>DAW 控制通道</span>
+                    <select id="selDawControlMode">
+                      <option value="auto">自动（MCU MIDI 优先，无则降级快捷键）</option>
+                      <option value="mcu_midi">仅 MCU MIDI 双向控制（推荐）</option>
+                      <option value="win32_hotkey">仅 Win32 前台快捷键</option>
+                    </select>
+                  </label>
+                  <div class="field">
+                    <span>MCU MIDI 状态</span>
+                    <div class="inline-meta-row">
+                      <span id="txtMcuLedStatus" class="hint-text">未连接</span>
+                      <button id="btnRefreshMidiPorts" class="btn-link" type="button">刷新端口</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>MCU MIDI 输出端口 (发送指令)</span>
+                    <select id="selMidiOutPort"><option value="">未选择</option></select>
+                  </label>
+                  <label class="field">
+                    <span>MCU MIDI 输入端口 (LED 回传)</span>
+                    <select id="selMidiInPort"><option value="">未选择</option></select>
+                  </label>
+                </div>
+
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>录音快捷键</span>
+                    <select id="selRecHotkey"></select>
+                  </label>
+                  <label class="field">
+                    <span>停止快捷键</span>
+                    <select id="selStopHotkey"></select>
+                  </label>
+                </div>
+                <div class="inline-warn hidden" id="spaceHotkeyWarn">
+                  <span>当前停止键为 Space（切换键），重复触发可能导致误播；推荐改为确定性停止「小键盘 0」。</span>
+                  <button id="btnSwitchNumpad0" class="btn-link" type="button">一键切换为小键盘 0</button>
+                </div>
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>开录倒计时（秒）</span>
+                    <select id="selCountdown">
+                      <option value="0">无倒计时</option>
+                      <option value="3">3 秒同步脉冲</option>
+                      <option value="5">5 秒同步脉冲</option>
+                    </select>
+                  </label>
+                  <label class="check-field">
+                    <input id="chkSyncBeep" type="checkbox" />
+                    <span>播放同步提示音</span>
+                  </label>
+                </div>
+
+                <div class="sub-divider"></div>
+                <label class="field">
+                  <span>本地视频热目录（可选：USB / SSD / iCloud 拷贝后自动入库配对）</span>
+                </label>
+                <div class="path-row">
+                  <input id="inpVideoWatchDir" type="text" readonly placeholder="未配置视频热目录" />
+                  <button id="btnPickVideoWatchDir" class="btn-subtle" type="button">选择</button>
+                  <button id="btnClearVideoWatchDir" class="btn-link" type="button">清除</button>
+                </div>
               </div>
             </details>
 
@@ -339,89 +353,7 @@
           </div>
         </div>
 
-        <!-- TAB 2: Built-in Studio Audio FX (Live Preview + WYSIWYG Export) -->
-        <div class="inspector-pane hidden" id="pane-fx">
-          <div class="rack-section">
-            <div class="section-head-toggle">
-              <h3>内置无损吉他效果链</h3>
-              <label class="switch-label">
-                <input id="chkFxEnabled" type="checkbox" />
-                <span>启用实时处理</span>
-              </label>
-            </div>
-            <p class="section-desc">针对已对齐的干声轨道实时添加立体声卷积混响、EQ 与压限，边看画面边听效果，不破坏原始录音文件。</p>
-            <div id="fxNoticeProcessed" class="inline-notice hidden">
-              当前音频源为外部回填的精修音轨，内置效果链已自动旁通；如需使用内置效果请切回原始干声。
-            </div>
-          </div>
-
-          <div class="rack-section" id="fxControlsWrap">
-            <h3>立体声混响（卷积 IR）</h3>
-            <div class="form-grid-1">
-              <label class="field">
-                <span>混响空间</span>
-                <select id="selReverbPreset"></select>
-              </label>
-            </div>
-            <div class="custom-ir-row hidden" id="customIrRow">
-              <input id="inpCustomIr" type="text" readonly placeholder="选择自定义 .wav 混响 IR" />
-              <button id="btnPickIr" class="btn-subtle" type="button">浏览 IR</button>
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>混响湿声比例 (Mix)</span><span class="num-val" id="valReverbMix">22%</span></div>
-              <input id="rngReverbMix" type="range" min="0" max="0.65" step="0.01" value="0.22" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>混响尾音时长 (Decay)</span><span class="num-val" id="valReverbDecay">1.8 s</span></div>
-              <input id="rngReverbDecay" type="range" min="0.4" max="4.5" step="0.1" value="1.8" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>预延迟 (Pre-Delay)</span><span class="num-val" id="valPreDelay">14 ms</span></div>
-              <input id="rngPreDelay" type="range" min="0" max="80" step="1" value="14" />
-            </div>
-
-            <div class="sub-divider"></div>
-            <h3>音色整形与动态</h3>
-            <div class="slider-field">
-              <div class="slider-head"><span>低切滤波 (High-Pass)</span><span class="num-val" id="valHp">75 Hz</span></div>
-              <input id="rngHp" type="range" min="20" max="220" step="5" value="75" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>低频 (110 Hz)</span><span class="num-val" id="valLowEq">0.0 dB</span></div>
-              <input id="rngLowEq" type="range" min="-8" max="8" step="0.5" value="0" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>中频 (950 Hz)</span><span class="num-val" id="valMidEq">0.0 dB</span></div>
-              <input id="rngMidEq" type="range" min="-8" max="8" step="0.5" value="0" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>高频空气感 (4.2 kHz)</span><span class="num-val" id="valHighEq">0.0 dB</span></div>
-              <input id="rngHighEq" type="range" min="-8" max="8" step="0.5" value="0" />
-            </div>
-
-            <div class="form-grid-2" style="margin-top: 8px;">
-              <label class="check-field">
-                <input id="chkComp" type="checkbox" />
-                <span>启用吉他压限</span>
-              </label>
-              <label class="check-field">
-                <input id="chkNormLufs" type="checkbox" />
-                <span>导出响度 -14 LUFS</span>
-              </label>
-            </div>
-
-            <div class="slider-field">
-              <div class="slider-head"><span>输出增益 (Gain)</span><span class="num-val" id="valGain">0.0 dB</span></div>
-              <input id="rngGain" type="range" min="-12" max="12" step="0.5" value="0" />
-            </div>
-            <div class="slider-field">
-              <div class="slider-head"><span>保留原视频环境声比例</span><span class="num-val" id="valAmbient">0%</span></div>
-              <input id="rngAmbient" type="range" min="0" max="35" step="1" value="0" />
-            </div>
-          </div>
-        </div>
-
-        <!-- TAB 3: Studio One Round-Trip & Native-Aligned Export -->
+        <!-- TAB 2: Studio One Round-Trip & Native-Aligned Export -->
         <div class="inspector-pane hidden" id="pane-export">
           <div class="rack-section">
             <h3>独立音频精修往返（Studio Pro / One 零二次对轨）</h3>
@@ -444,7 +376,7 @@
             <label class="field" style="margin-top: 8px;">
               <span>当前合成使用的音轨</span>
               <select id="selAudioSource">
-                <option value="raw">原始 DAW 干声（配合内置效果链）</option>
+                <option value="raw">原始 DAW 干声（无损直通）</option>
                 <option value="processed_pre_aligned" disabled>回填精修 WAV（基于 00:00 对齐分轨，偏移 0ms）</option>
                 <option value="processed_apply_offset" disabled>回填精修 WAV（基于原始工程，套用锁定偏移）</option>
               </select>
@@ -469,31 +401,36 @@
               </label>
             </div>
 
-            <div class="form-grid-2">
-              <label class="field">
-                <span>HDR 色彩策略（重编码时）</span>
-                <select id="selHdrPolicy">
-                  <option value="auto">自动（直通保留 / 裁切优先 HDR）</option>
-                  <option value="preserve_hdr">保留 10-bit HDR (HEVC hvc1)</option>
-                  <option value="tonemap_sdr">色域映射至 8-bit SDR (Rec.709)</option>
-                </select>
-              </label>
-              <div class="field" style="justify-content:flex-end;gap:6px;">
-                <label class="check-field">
-                  <input id="chkCfrNormalize" type="checkbox" />
-                  <span>VFR→CFR 恒定帧率</span>
-                </label>
-                <label class="check-field">
-                  <input id="chkUseHwEncoder" type="checkbox" checked />
-                  <span>优先 GPU 硬编</span>
-                </label>
-              </div>
-            </div>
-
             <div class="path-row">
               <input id="inpExportDir" type="text" readonly placeholder="输出文件夹" />
               <button id="btnPickExportDir" class="btn-subtle" type="button">更改目录</button>
             </div>
+
+            <details class="fold-card" id="advancedExportCard">
+              <summary>高级编码选项（HDR / CFR / GPU 硬编）</summary>
+              <div class="fold-body">
+                <div class="form-grid-2">
+                  <label class="field">
+                    <span>HDR 色彩策略（重编码时）</span>
+                    <select id="selHdrPolicy">
+                      <option value="auto">自动（直通保留 / 裁切优先 HDR）</option>
+                      <option value="preserve_hdr">保留 10-bit HDR (HEVC hvc1)</option>
+                      <option value="tonemap_sdr">色域映射至 8-bit SDR (Rec.709)</option>
+                    </select>
+                  </label>
+                  <div class="field" style="justify-content:flex-end;gap:6px;">
+                    <label class="check-field">
+                      <input id="chkCfrNormalize" type="checkbox" />
+                      <span>VFR→CFR 恒定帧率</span>
+                    </label>
+                    <label class="check-field">
+                      <input id="chkUseHwEncoder" type="checkbox" checked />
+                      <span>优先 GPU 硬编</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </details>
 
             <button id="btnExportMp4" class="btn-primary btn-full" type="button">一键导出原生对齐成片</button>
             <div class="export-progress hidden" id="exportProgressWrap">

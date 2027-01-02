@@ -292,7 +292,7 @@ async function startStandaloneServer({
         let result = null;
         if (p === '/api/update-settings') {
           const cleanPatch = sanitizeSettingsPatch(body);
-          for (const dirKey of ['roundTripWatchDir', 'exportDir']) {
+          for (const dirKey of ['roundTripWatchDir', 'videoUploadDir', 'exportDir']) {
             if (Object.prototype.hasOwnProperty.call(cleanPatch, dirKey)) {
               if (!isPathInsideDir(cleanPatch[dirKey], core.baseDir)) {
                 throw createHttpError(403, `独立服务模式禁止将 ${dirKey} 设置在工作区目录之外`);

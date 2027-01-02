@@ -266,10 +266,13 @@ async function runTests() {
     const rawEv = await capturedRawPromise;
     assert.equal(rawEv.fileName, 'Guitar_Amp_Take_01.wav');
 
-    console.log('=== [6/6] iPhone LAN Server (HTTP, HTTPS, QR SVG, WebSocket, Multipart Upload) ===');
+    console.log('=== [6/6] iPhone LAN Server (HTTPS QR SVG, HTTP Handoff, WebSocket, Multipart Upload) ===');
     const snap = await core.getFullSnapshot();
-    assert.ok(snap.lan.qrHttpSvg.includes('<svg'), 'HTTP QR SVG must render');
+    assert.equal(snap.lan.mode, 'https', 'LAN QR mode must default to https');
+    assert.ok(snap.lan.qrSvg.includes('<svg'), 'Primary HTTPS QR SVG must render');
+    assert.ok(snap.lan.httpsQrSvg.includes('<svg'), 'httpsQrSvg must render');
     assert.ok(snap.lan.qrHttpsSvg.includes('<svg'), 'HTTPS QR SVG must render');
+    assert.equal(snap.lan.qrHttpSvg, undefined, 'HTTP Native 4K QR SVG must be removed');
     assert.ok(snap.lan.pairingToken && snap.lan.pairingToken.length >= 24, 'LAN pairingToken must be present');
     const lanTokenParam = encodeURIComponent(snap.lan.pairingToken);
 
@@ -281,7 +284,23 @@ async function runTests() {
       }).on('error', reject);
     });
     assert.equal(httpHtml.status, 200);
-    assert.ok(httpHtml.data.includes('Camera2StudioRecording'), 'Mobile companion HTML must load');
+    assert.ok(httpHtml.data.includes('Camera2StudioRecording'), 'HTTP handoff HTML must load');
+    assert.ok(httpHtml.data.includes('panelHttpsHandoff') && httpHtml.data.includes('/api/ca.cer'), 'HTTP route must render HTTPS handoff + Root CA link');
+
+    const httpsHtml = await new Promise((resolve, reject) => {
+      https.get(
+        `https://127.0.0.1:${snap.lan.httpsPort}/?token=${lanTokenParam}`,
+        { rejectUnauthorized: false },
+        (res) => {
+          let data = '';
+          res.on('data', (c) => (data += c));
+          res.on('end', () => resolve({ status: res.statusCode, data }));
+        }
+      ).on('error', reject);
+    });
+    assert.equal(httpsHtml.status, 200);
+    assert.ok(httpsHtml.data.includes('panelWebCam'), 'HTTPS route must render WebCam companion');
+    assert.ok(!httpsHtml.data.includes('panelNative'), 'HTTPS route must not include removed Native 4K panel');
 
     const httpsHealth = await new Promise((resolve, reject) => {
       https.get(

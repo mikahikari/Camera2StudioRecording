@@ -471,9 +471,9 @@ button.status-item:hover {
 
 .inspector-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   padding: 10px 14px;
-  gap: 4px;
+  gap: 6px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   flex-shrink: 0;
@@ -552,21 +552,6 @@ button.status-item:hover {
   margin: 0;
   font-size: var(--text-sm);
   color: var(--muted);
-}
-
-.section-head-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.switch-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-sm);
-  color: var(--amber);
-  cursor: pointer;
 }
 
 .sub-divider {
@@ -727,12 +712,25 @@ select:focus, input[type="text"]:focus, input[type="number"]:focus {
 
 .path-row {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 6px;
 }
 
 .path-row input {
   flex: 1;
   min-width: 0;
+}
+
+.path-row button {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding-left: 11px;
+  padding-right: 11px;
+}
+
+.path-row select {
+  flex-shrink: 0;
+  min-width: 110px;
 }
 
 .form-grid-2 {
@@ -783,19 +781,6 @@ input[type="range"] {
   accent-color: var(--amber);
   width: 100%;
   cursor: pointer;
-}
-
-.slider-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.slider-head {
-  display: flex;
-  justify-content: space-between;
-  font-size: var(--text-sm);
-  color: var(--muted);
 }
 
 .num-val {
@@ -907,15 +892,6 @@ input[type="range"] {
   font-variant-numeric: tabular-nums;
 }
 
-.inline-notice {
-  padding: 9px 11px;
-  border-radius: 6px;
-  background: var(--amber-dim);
-  border: 1px solid rgba(229, 147, 58, 0.35);
-  font-size: var(--text-sm);
-  color: var(--text);
-}
-
 .action-pair {
   display: flex;
   align-items: center;
@@ -954,15 +930,6 @@ input[type="range"] {
   width: 0%;
   background: var(--amber);
   transition: width 160ms ease;
-}
-
-.custom-ir-row {
-  display: flex;
-  gap: 8px;
-}
-
-.custom-ir-row input {
-  flex: 1;
 }
 
 /* Toast */
@@ -1039,22 +1006,35 @@ input[type="range"] {
   background: var(--well);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 9px 11px;
+  transition: border-color 150ms ease;
+}
+
+.fold-card:hover {
+  border-color: var(--border-strong);
+}
+
+.fold-card[open] {
+  border-color: rgba(229, 147, 58, 0.28);
 }
 
 .fold-card summary {
   cursor: pointer;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
   user-select: none;
+  list-style-position: outside;
+  margin-left: 14px;
 }
 
 .fold-body {
   margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
 }
 
 .mono-line {
@@ -1062,4 +1042,10 @@ input[type="range"] {
   font-size: 11px;
   color: var(--muted);
   word-break: break-all;
+}
+
+@media (max-width: 1200px) {
+  .workbench {
+    grid-template-columns: minmax(0, 1fr) 368px;
+  }
 }

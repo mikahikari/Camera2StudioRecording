@@ -775,10 +775,10 @@ async function testIssue12(tmpRoot, media) {
     assert.ok(csp.includes("script-src 'nonce-") && csp.includes("frame-ancestors 'none'"), 'CSP with nonce required');
     const cookieStr = String(pageRes.headers['set-cookie'] || '');
     assert.ok(cookieStr.includes('HttpOnly') && cookieStr.includes('SameSite=Strict'), 'LAN cookie must be HttpOnly + SameSite=Strict');
-    assert.ok(pageRes.text.includes('X-ToneSync-Token'), 'Mobile page must send token header on upload');
+    assert.ok(pageRes.text.includes('panelHttpsHandoff') && pageRes.text.includes('/api/ca.cer'), 'HTTP page must render HTTPS handoff with Root CA link');
     const lanCookie = cookieStr.split(';')[0];
 
-    // HTTPS cookie includes Secure attribute
+    // HTTPS cookie includes Secure attribute and full WebCam companion page sends X-ToneSync-Token header
     const httpsPageRes = await httpRequest({
       port: httpsPort,
       reqPath: `/?token=${encodeURIComponent(token)}`,
@@ -786,6 +786,8 @@ async function testIssue12(tmpRoot, media) {
     });
     assert.equal(httpsPageRes.status, 200);
     assert.ok(String(httpsPageRes.headers['set-cookie'] || '').includes('Secure'), 'HTTPS LAN cookie must include Secure');
+    assert.ok(httpsPageRes.text.includes('X-ToneSync-Token'), 'HTTPS mobile companion page must send token header on upload');
+    assert.ok(httpsPageRes.text.includes('panelWebCam') && !httpsPageRes.text.includes('panelNative'), 'HTTPS page must serve WebCam-only companion');
 
     // Cookie-authenticated /api/health works
     const healthCookie = await httpRequest({

@@ -28,6 +28,7 @@ const {
   timingSafeTokenEqual,
   isPathInsideDir,
   parseCookies,
+  validateLocalPathString,
 } = require('./security');
 
 const LAN_COOKIE_NAME = 'tonesync_lan_token';
@@ -314,6 +315,17 @@ class LanCompanionServer extends EventEmitter {
     fs.mkdirSync(this.uploadsDir, { recursive: true });
   }
 
+  setUploadsDir(dirPath) {
+    const clean = validateLocalPathString(dirPath, 'videoUploadDir', { allowEmpty: false });
+    const resolved = path.resolve(clean);
+    fs.mkdirSync(resolved, { recursive: true });
+    this.uploadsDir = resolved;
+    if (this.uploadEngine && typeof this.uploadEngine.setUploadsDir === 'function') {
+      this.uploadEngine.setUploadsDir(resolved);
+    }
+    return this.uploadsDir;
+  }
+
   async _dispatchVideoUploaded(uploadInfo) {
     if (typeof this.onVideoUploaded === 'function') {
       await this.onVideoUploaded(uploadInfo);
@@ -493,18 +505,29 @@ class LanCompanionServer extends EventEmitter {
     };
   }
 
-  async getQrInfo(mode = 'http') {
-    if (mode === 'https' && this.httpsServer) {
+  async getQrInfo() {
+    if (this.httpsServer) {
       await this.ensureCertUpToDate();
     }
     const urls = this.getUrls();
-    const targetUrl = mode === 'https' ? urls.httpsUrl : urls.httpUrl;
+    const targetUrl = urls.httpsUrl;
     const svg = await QRCode.toString(targetUrl, {
       type: 'svg',
       margin: 2,
       color: { dark: '#111215', light: '#f4f2ed' },
     });
-    return { ...urls, mode, targetUrl, qrSvg: svg };
+    return {
+      ...urls,
+      mode: 'https',
+      targetUrl,
+      qrSvg: svg,
+      httpsQrSvg: svg,
+      qrHttpsSvg: svg,
+    };
+  }
+
+  async getQrData() {
+    return this.getQrInfo();
   }
 
   _removeClient(ws) {
@@ -1165,10 +1188,12 @@ class LanCompanionServer extends EventEmitter {
       const stem = path.basename(baseOriginal, safeExt)
         .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_')
         .slice(0, 48);
+      const targetUploadsDir = path.resolve(this.uploadsDir);
+      fs.mkdirSync(targetUploadsDir, { recursive: true });
       const outName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${stem || 'iphone'}${safeExt}`;
-      const candidatePath = path.join(this.uploadsDir, outName);
+      const candidatePath = path.join(targetUploadsDir, outName);
 
-      if (!isPathInsideDir(candidatePath, this.uploadsDir)) {
+      if (!isPathInsideDir(candidatePath, targetUploadsDir)) {
         uploadError = { statusCode: 400, message: '非法上传目标文件名' };
         fileStream.resume();
         return;

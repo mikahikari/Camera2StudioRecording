@@ -29,6 +29,7 @@ const ALLOWED_SETTINGS_KEYS = Object.freeze(
     'studioOneSongDir',
     'roundTripWatchDir',
     'videoImportWatchDir',
+    'videoUploadDir',
     'exportDir',
     'recordHotkey',
     'stopHotkey',
@@ -213,7 +214,7 @@ function sanitizeSettingsPatch(patch) {
 
     if (key === 'studioOneSongDir' || key === 'videoImportWatchDir') {
       sanitized[key] = validateLocalPathString(val, key, { allowEmpty: true });
-    } else if (key === 'roundTripWatchDir' || key === 'exportDir') {
+    } else if (key === 'roundTripWatchDir' || key === 'videoUploadDir' || key === 'exportDir') {
       sanitized[key] = validateLocalPathString(val, key, { allowEmpty: false });
     } else if (key === 'recordHotkey' || key === 'stopHotkey') {
       if (!isValidHotkeyId(val)) {
@@ -472,6 +473,25 @@ function collectRegisteredCustomIrPaths(core, trustedIrFiles = null) {
   return allowed;
 }
 
+function collectAllowedUploadDirs(core) {
+  const state = core?.store?.getState?.();
+  const settings = state?.settings || {};
+  const dirs = new Set();
+  const candidates = [
+    core?.defaultUploadsDir,
+    core?.uploadsDir,
+    typeof core?.getVideoUploadDir === 'function' ? core.getVideoUploadDir() : null,
+    settings.videoUploadDir,
+    ...(typeof core?.getKnownUploadDirs === 'function' ? core.getKnownUploadDirs() : []),
+  ];
+  for (const dir of candidates) {
+    if (typeof dir === 'string' && dir.trim() && !isUncPath(dir)) {
+      dirs.add(path.resolve(dir));
+    }
+  }
+  return Array.from(dirs);
+}
+
 function resolveAllowedMediaPath(core, targetPath) {
   if (typeof targetPath !== 'string' || !targetPath.trim() || isUncPath(targetPath)) {
     return null;
@@ -481,7 +501,10 @@ function resolveAllowedMediaPath(core, targetPath) {
 
   const normalized = normalizePathForCompare(targetPath);
   const allowed = collectRegisteredTakeMediaPaths(core);
-  if (!allowed.has(normalized)) return null;
+  const uploadDirs = collectAllowedUploadDirs(core);
+  const inRegistered = allowed.has(normalized);
+  const inUploadDir = uploadDirs.some((dir) => isPathInsideDir(targetPath, dir));
+  if (!inRegistered && !inUploadDir) return null;
 
   const resolved = path.resolve(targetPath);
   try {
@@ -489,6 +512,9 @@ function resolveAllowedMediaPath(core, targetPath) {
     if (isUncPath(real)) return null;
     if (!fs.statSync(real).isFile()) return null;
     if (!ALLOWED_MEDIA_EXTS.has(path.extname(real).toLowerCase())) return null;
+    if (!inRegistered && !uploadDirs.some((dir) => isPathInsideDir(real, dir))) {
+      return null;
+    }
     return real;
   } catch {
     return null;
@@ -585,7 +611,7 @@ function resolveAllowedRevealPath(core, targetPath, { trustedDirs = null } = {})
   const allowedDirs = new Set();
   for (const dir of [
     core?.exportsDir,
-    core?.uploadsDir,
+    ...collectAllowedUploadDirs(core),
     settings.exportDir,
     settings.roundTripWatchDir,
     settings.studioOneSongDir,

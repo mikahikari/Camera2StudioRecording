@@ -1,10 +1,11 @@
 /**
  * Serves the zero-install iPhone Safari companion web app over LAN.
- * Supports:
- *  1) Native 4K60 HDR / ProRes Camera + Studio Pro / Studio One Remote (plain HTTP, zero TLS warning)
- *  2) Live Safari Web Camera 4K30 / 1080p60 synchronized streaming capture (HTTPS)
- *  3) Full-screen Tally monitor, Bluetooth HID foot-pedal shortcuts, 5s safe NG discard & restart,
- *     real-time mic level/CLIP meter, resumable/streaming uploads, and optional Root CA trust guide.
+ * Architecture (v0.0.5+):
+ *  - HTTPS WebCam Live Synchronized Capture ONLY (4K@30fps / 1080p@60fps / 1080p@30fps streaming)
+ *  - Full-screen Tally monitor, Bluetooth HID foot-pedal shortcuts, 5s safe NG discard & restart,
+ *    real-time mic level/CLIP meter, Wake Lock, background salvage, and optional Root CA trust guide.
+ *  - Plain HTTP requests receive a minimal HTTPS-only handoff page with a one-tap HTTPS launch
+ *    button AND direct HTTP Root CA certificate download link (GET /api/ca.cer) for iOS trust setup.
  */
 
 function escapeHtmlAttr(str) {
@@ -19,6 +20,121 @@ function escapeHtmlAttr(str) {
 
 function escapeHtmlText(str) {
   return escapeHtmlAttr(str);
+}
+
+function renderHttpHandoffHtml({
+  safeHttpsUrl,
+  safeHttpUrl,
+  safeCaCertUrl,
+  safeCaFp,
+  safeMdnsHost,
+  safeNonceAttr,
+}) {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Camera2StudioRecording · 进入 HTTPS 网页同录</title>
+  <style>
+    :root {
+      --bg: #111215;
+      --panel: #191b20;
+      --well: #0d0e11;
+      --line: rgba(255, 255, 255, 0.09);
+      --text: #f3f1ec;
+      --muted: #9da2ad;
+      --amber: #e5933a;
+      --green: #34c77b;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif;
+      min-height: 100dvh;
+    }
+    body {
+      padding: calc(20px + env(safe-area-inset-top)) 16px calc(28px + env(safe-area-inset-bottom));
+      display: flex; flex-direction: column; gap: 14px; max-width: 520px; margin: 0 auto;
+    }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding-bottom: 12px; border-bottom: 1px solid var(--line);
+    }
+    .brand { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+    .badge {
+      font-size: 12px; font-weight: 600; color: var(--amber);
+      background: rgba(229, 147, 58, 0.14); border: 1px solid rgba(229, 147, 58, 0.35);
+      padding: 4px 10px; border-radius: 999px;
+    }
+    .panel {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+      padding: 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    h1, h2 { margin: 0; font-size: 17px; font-weight: 700; }
+    p { margin: 0; font-size: 14px; line-height: 1.55; color: var(--muted); }
+    .big-btn {
+      width: 100%; border: 0; border-radius: 12px; padding: 15px;
+      font-size: 16px; font-weight: 700; cursor: pointer; text-decoration: none;
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      transition: transform 0.14s ease, opacity 0.14s ease;
+    }
+    .big-btn:active { transform: scale(0.98); }
+    .btn-amber { background: var(--amber); color: #121214; }
+    .btn-ghost { background: var(--well); color: var(--text); border: 1px solid var(--line); }
+    .steps {
+      background: var(--well); border: 1px solid var(--line); border-radius: 10px;
+      padding: 12px; font-size: 12px; line-height: 1.6; color: var(--muted);
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .mono-fp { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; word-break: break-all; color: #c7cbd4; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">Camera2StudioRecording</div>
+    <span class="badge">HTTPS 网页同录</span>
+  </div>
+
+  <section class="panel" id="panelHttpsHandoff">
+    <h1>请通过 HTTPS 进入网页同录</h1>
+    <p>iPhone Safari 调用摄像头与麦克风进行实时同步直录，必须使用 HTTPS 安全连接。点击下方按钮即可进入 HTTPS 网页同录拍摄端。</p>
+    <a class="big-btn btn-amber" id="linkSwitchHttps" href="${safeHttpsUrl}" data-http-url="${safeHttpUrl}">一键进入 HTTPS 网页同录</a>
+    <p style="font-size:12px;">若尚未安装本机根证书，首次进入 HTTPS 时在 Safari 中点「显示详细信息 → 访问此网站」一次即可，或先按下方步骤安装 Root CA 永久免警告。</p>
+  </section>
+
+  <section class="panel" id="caGuideCard">
+    <h2>安装本机 Root CA 证书（推荐 · 免 TLS 警告）</h2>
+    <p>可直接通过当前 HTTP 通道下载描述文件并在 iOS 中启用信任，之后扫码进入 HTTPS 网页同录零弹窗。</p>
+    ${safeCaCertUrl
+      ? `<a class="big-btn btn-ghost" id="linkDownloadCa" href="${safeCaCertUrl}">下载 Camera2StudioRecording-RootCA.cer</a>`
+      : '<p>请通过电脑端配对二维码或配对链接访问以获取证书下载入口。</p>'}
+    <div class="steps">
+      <div>1. 点击上方按钮下载本机 Root CA 描述文件。</div>
+      <div>2. 打开 iPhone「设置 → 通用 → VPN 与设备管理」安装该描述文件。</div>
+      <div>3. 打开 iPhone「设置 → 通用 → 关于本机 → 证书信任设置」开启完全信任。</div>
+      <div>4. 返回本页，点击上方「一键进入 HTTPS 网页同录」。</div>
+      ${safeMdnsHost ? `<div>固定局域网域名：<span class="mono-fp">${safeMdnsHost}</span></div>` : ''}
+      ${safeCaFp ? `<div>SHA-256 指纹：<span class="mono-fp">${safeCaFp}</span></div>` : ''}
+    </div>
+  </section>
+
+  <script${safeNonceAttr}>
+    const isHttps = false;
+    try {
+      if (window.history && window.history.replaceState && location.search && location.search.includes('token=')) {
+        const cleanParams = new URLSearchParams(location.search);
+        cleanParams.delete('token');
+        const nextQuery = cleanParams.toString();
+        window.history.replaceState(null, '', (location.pathname || '/') + (nextQuery ? '?' + nextQuery : '') + (location.hash || ''));
+      }
+    } catch {}
+  </script>
+</body>
+</html>`;
 }
 
 function renderMobileCompanionHtml({
@@ -39,6 +155,17 @@ function renderMobileCompanionHtml({
   const safeNonceAttr = cspNonce ? ` nonce="${escapeHtmlAttr(cspNonce)}"` : '';
   const serializedToken = JSON.stringify(String(pairingToken || ''));
 
+  if (!isHttps) {
+    return renderHttpHandoffHtml({
+      safeHttpsUrl,
+      safeHttpUrl,
+      safeCaCertUrl,
+      safeCaFp,
+      safeMdnsHost,
+      safeNonceAttr,
+    });
+  }
+
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -46,7 +173,7 @@ function renderMobileCompanionHtml({
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Camera2StudioRecording iPhone 拍摄端</title>
+  <title>Camera2StudioRecording iPhone 网页同录端</title>
   <style>
     :root {
       --bg: #111215;
@@ -82,15 +209,6 @@ function renderMobileCompanionHtml({
     }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
     .dot.ok { background: var(--green); }
-    .tabs {
-      display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
-      background: var(--well); border: 1px solid var(--line); border-radius: 10px; padding: 4px;
-    }
-    .tab {
-      border: 0; background: transparent; color: var(--muted); font-size: 14px; font-weight: 600;
-      padding: 10px 8px; border-radius: 7px; cursor: pointer;
-    }
-    .tab.active { background: var(--panel); color: var(--text); }
     .panel {
       background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
       padding: 16px; display: flex; flex-direction: column; gap: 12px;
@@ -102,7 +220,6 @@ function renderMobileCompanionHtml({
       font-size: 12px; line-height: 1.5; color: var(--muted);
       background: var(--well); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
     }
-    .hint-warn { border-color: rgba(229, 147, 58, 0.45); color: #f4d5b0; }
     .big-btn {
       width: 100%; border: 0; border-radius: 12px; padding: 15px;
       font-size: 16px; font-weight: 700; cursor: pointer;
@@ -154,7 +271,6 @@ function renderMobileCompanionHtml({
     video.preview {
       width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 10px; object-fit: cover;
     }
-    input[type="file"] { display: none; }
     .countdown-overlay {
       position: fixed; inset: 0; background: rgba(10, 11, 14, 0.92);
       display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -199,62 +315,15 @@ function renderMobileCompanionHtml({
     </div>
   </div>
 
-  <div class="tabs" role="tablist">
-    <button class="tab active" id="tabNative" type="button">原生 4K 相机 + 遥控</button>
-    <button class="tab" id="tabWebCam" type="button">网页同步直录</button>
-  </div>
-
-  <!-- Mode 1: Native 4K Camera & Studio Pro / Studio One Remote -->
-  <section class="panel" id="panelNative">
+  <!-- HTTPS Live Safari WebCam Simultaneous Start/Stop -->
+  <section class="panel" id="panelWebCam">
     <div class="row" style="justify-content:space-between;">
-      <h2 style="flex:none;">遥控 Studio Pro / Studio One 录音</h2>
+      <h2 style="flex:none;">网页相机一键同启同停 (HTTPS)</h2>
       <button class="big-btn btn-ghost btn-sm" id="btnOpenTally" type="button" style="flex:none;width:auto;padding:6px 10px;">全屏 Tally</button>
     </div>
-    <p>抱着吉他直接点下方按钮，远程触发电脑 Studio Pro（含 Studio Pro 8）或 Studio One Pro 开始或停止录音，并播放同步参考音提示。</p>
-    <div class="timer" id="remoteTimer">00:00.0</div>
-    <button class="big-btn btn-rec" id="btnRemoteToggle" type="button">开始联动 Studio Pro / One 录音</button>
-    <div class="row hidden" id="ngActionRow">
-      <button class="big-btn btn-amber btn-sm" id="btnNgDiscardRestart" type="button">NG 作废并立即重录 (5s)</button>
-    </div>
-    <label class="toggle-row">
-      <span>蓝牙 HID 翻页脚踏板快捷键（Space/PageDown 启停 · Esc/PageUp NG）</span>
-      <input type="checkbox" id="chkHidFootPedal" checked />
-    </label>
-    <div class="hint" id="hidBoundaryNote">
-      说明：iOS Safari 无法拦截系统音量键自拍器（仅支持蓝牙键盘/HID 翻页踏板）。
-    </div>
-  </section>
-
-  <section class="panel" id="panelUpload">
-    <h2>传回 iPhone 原生高清视频</h2>
-    <p>用 iPhone 原生相机拍 4K/60fps HDR 或 ProRes 后，支持分片断点续传与批量队列回传到电脑自动配对对轨。</p>
-    <div class="hint hint-warn">
-      <strong>保 4K HDR 原画不转码：</strong>在相册选择器左下角点「选项」→ 格式选「<strong>当前</strong>」；或先存到「文件」App 再用下方原样入口上传。
-    </div>
-    <input type="file" id="fileCapture" accept="video/*" capture="environment" />
-    <input type="file" id="fileLibrary" accept="video/*" multiple />
-    <input type="file" id="fileRawFiles" multiple />
-    <button class="big-btn btn-amber" id="btnShootNative" type="button">打开 iPhone 相机拍摄并回传</button>
-    <button class="big-btn btn-ghost" id="btnPickLibrary" type="button">从相册选择视频上传（支持多选批量）</button>
-    <button class="big-btn btn-ghost btn-sm" id="btnPickRawFiles" type="button">从「文件」App 原样选择（零转码）</button>
-    <div class="progress-wrap hidden" id="uploadWrap"><div class="progress-bar" id="uploadBar"></div></div>
-    <div class="row hidden" id="uploadActionRow">
-      <button class="big-btn btn-amber btn-sm hidden" id="btnRetryUpload" type="button">重新上传</button>
-      <button class="big-btn btn-ghost btn-sm hidden" id="btnCancelUpload" type="button">取消上传</button>
-    </div>
-    <div class="status-line" id="uploadStatus"></div>
-  </section>
-
-  <!-- Mode 2: Live Safari Camera Simultaneous Start/Stop -->
-  <section class="panel hidden" id="panelWebCam">
-    <h2>网页相机一键同启同停</h2>
-    <div id="httpsNotice" class="${isHttps ? 'hidden' : ''}">
-      <p>iPhone Safari 启用网页相机需要 HTTPS 加密连接。点击下方切换（首次访问点「高级 → 继续访问」一次即可）。</p>
-      <a class="big-btn btn-amber" id="linkSwitchHttps" href="${safeHttpsUrl}" data-http-url="${safeHttpUrl}" style="text-decoration:none; margin-top:10px;">切换到 HTTPS 同步拍摄模式</a>
-    </div>
-    <div id="webCamControls" class="${isHttps ? '' : 'hidden'}">
+    <div id="webCamControls">
       <div class="hint" style="margin-bottom:10px;">
-        WebKit 能力边界：网页直录最高支持 <strong>8-bit SDR 4K@30fps / 1080p@60fps</strong>（流式边录边传 &lt;50MB 内存）；如需 4K60 HDR / ProRes 请切回「原生 4K 相机」模式。
+        HTTPS 网页同录支持最高 <strong>8-bit SDR 4K@30fps / 1080p@60fps</strong>（流式边录边传 &lt;50MB 内存），与电脑端 Studio Pro / Studio One 一键同启同停并自动对轨。
       </div>
       <video class="preview" id="camPreview" playsinline autoplay muted></video>
       <div class="status-line" id="camActualInfo" style="margin-top:4px;font-size:12px;"></div>
@@ -289,6 +358,13 @@ function renderMobileCompanionHtml({
       <div class="row hidden" id="webCamNgRow" style="margin-top:8px;">
         <button class="big-btn btn-amber btn-sm" id="btnWebCamNgRestart" type="button">NG 作废并立即重录 (5s)</button>
       </div>
+      <label class="toggle-row" style="margin-top:10px;">
+        <span>蓝牙 HID 翻页脚踏板快捷键（Space/PageDown 启停 · Esc/PageUp NG）</span>
+        <input type="checkbox" id="chkHidFootPedal" checked />
+      </label>
+      <div class="hint" id="hidBoundaryNote" style="margin-top:6px;">
+        说明：iOS Safari 无法拦截系统音量键自拍器（仅支持蓝牙键盘/HID 翻页踏板）。
+      </div>
       <div class="progress-wrap hidden" id="webCamUploadWrap" style="margin-top:12px;"><div class="progress-bar" id="webCamUploadBar"></div></div>
       <div class="row hidden" id="webCamActionRow" style="margin-top:10px;">
         <button class="big-btn btn-amber btn-sm hidden" id="btnWebCamRetryUpload" type="button">重新上传</button>
@@ -299,7 +375,7 @@ function renderMobileCompanionHtml({
     </div>
   </section>
 
-  <!-- Optional Local Root CA 3-step trust guide (Issue #25) -->
+  <!-- Optional Local Root CA 3-step trust guide -->
   <details class="ca-guide" id="caGuideDetails">
     <summary>永久消除 HTTPS 证书警告（可选 · 3 步安装本机 Root CA）</summary>
     <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;line-height:1.5;">
@@ -311,7 +387,7 @@ function renderMobileCompanionHtml({
     </div>
   </details>
 
-  <!-- Full-screen Tally Monitor Overlay (Issue #24) -->
+  <!-- Full-screen Tally Monitor Overlay -->
   <div class="tally-overlay hidden" id="tallyOverlay">
     <div class="tally-badges">
       <span class="tally-badge" id="tallyRecBadge">STANDBY</span>
@@ -332,7 +408,7 @@ function renderMobileCompanionHtml({
   </div>
 
   <script${safeNonceAttr}>
-    const isHttps = ${isHttps ? 'true' : 'false'};
+    const isHttps = true;
     const pairingToken = ${serializedToken} || (typeof URLSearchParams === 'function' && location.search ? new URLSearchParams(location.search).get('token') : '') || '';
     if (window.history && window.history.replaceState && location.search && location.search.includes('token=')) {
       const cleanParams = new URLSearchParams(location.search);
@@ -350,12 +426,12 @@ function renderMobileCompanionHtml({
     let currentSessionId = null;
     let syncSessionSeq = 0;
     let activeCountdownCancel = null;
-    let activeClientMode = 'native';
+    const activeClientMode = 'webcam';
     let localStandaloneRecording = false;
     let lastStreamUploadId = null;
     let ngWindowTimer = null;
 
-    // Persistent clientId to prevent WS 429 on reconnect (Issue #17)
+    // Persistent clientId to prevent WS 429 on reconnect
     let clientId = '';
     try {
       if (typeof localStorage !== 'undefined' && localStorage) {
@@ -370,9 +446,8 @@ function renderMobileCompanionHtml({
       clientId = 'mob_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
     }
 
-    // Independent timer handles for Remote & WebCam modes
+    // Timer handle for WebCam & Tally display
     const clocks = {
-      remote: { handle: null, startAt: 0, elId: 'remoteTimer' },
       webcam: { handle: null, startAt: 0, elId: 'webCamTimer' },
     };
 
@@ -389,17 +464,13 @@ function renderMobileCompanionHtml({
     let camMeterAnalyser = null;
     let camMeterTimer = null;
     let wakeLockSentinel = null;
-    let activeStreamUpload = null; // { uploadId, seq, queue, failed, salvage, ext, mimeType }
+    let activeStreamUpload = null; // { uploadId, seq, queue, failed, salvage, discarded, ext, mimeType }
 
-    // Upload concurrency lock, batch queue, & anti-loss retry cache
+    // Upload concurrency lock & anti-loss retry cache (fallback when streaming is unavailable)
     let isUploading = false;
     let activeUploadXhr = null;
     let activeUploadAbort = null;
     let lastUploadFile = null;
-    let lastUploadTarget = 'native';
-    let pendingBatchQueue = [];
-    let batchTotalCount = 0;
-    let batchDoneCount = 0;
     const UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
     const CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 
@@ -432,28 +503,16 @@ function renderMobileCompanionHtml({
       } catch {}
     }
 
-    function getUploadUi(target) {
-      if (target === 'webcam') {
-        return {
-          target: 'webcam',
-          statusEl: $('webCamStatus'),
-          wrapEl: $('webCamUploadWrap'),
-          barEl: $('webCamUploadBar'),
-          actionRow: $('webCamActionRow'),
-          retryBtn: $('btnWebCamRetryUpload'),
-          cancelBtn: $('btnWebCamCancelUpload'),
-          downloadBtn: $('btnWebCamDownloadFallback'),
-        };
-      }
+    function getUploadUi() {
       return {
-        target: 'native',
-        statusEl: $('uploadStatus'),
-        wrapEl: $('uploadWrap'),
-        barEl: $('uploadBar'),
-        actionRow: $('uploadActionRow'),
-        retryBtn: $('btnRetryUpload'),
-        cancelBtn: $('btnCancelUpload'),
-        downloadBtn: null,
+        target: 'webcam',
+        statusEl: $('webCamStatus'),
+        wrapEl: $('webCamUploadWrap'),
+        barEl: $('webCamUploadBar'),
+        actionRow: $('webCamActionRow'),
+        retryBtn: $('btnWebCamRetryUpload'),
+        cancelBtn: $('btnWebCamCancelUpload'),
+        downloadBtn: $('btnWebCamDownloadFallback'),
       };
     }
 
@@ -483,12 +542,10 @@ function renderMobileCompanionHtml({
         ngWindowTimer = null;
       }
       if (uploadId) lastStreamUploadId = uploadId;
-      if ($('ngActionRow')) $('ngActionRow').classList.toggle('hidden', !show);
       if ($('webCamNgRow')) $('webCamNgRow').classList.toggle('hidden', !show);
       if (show) {
         ngWindowTimer = setTimeout(() => {
           ngWindowTimer = null;
-          if ($('ngActionRow')) $('ngActionRow').classList.add('hidden');
           if ($('webCamNgRow')) $('webCamNgRow').classList.add('hidden');
         }, 5500);
       }
@@ -497,10 +554,11 @@ function renderMobileCompanionHtml({
     function updateTallyUi(dawStatus = null) {
       const overlay = $('tallyOverlay');
       if (!overlay) return;
-      overlay.classList.toggle('recording', isRemoteRecording);
+      const activeRec = Boolean(isRemoteRecording || (mediaRecorder && mediaRecorder.state === 'recording'));
+      overlay.classList.toggle('recording', activeRec);
       if ($('tallyRecBadge')) {
-        $('tallyRecBadge').textContent = isRemoteRecording ? 'REC ●' : (currentPhase === 'countdown' ? 'COUNTDOWN' : 'STANDBY');
-        $('tallyRecBadge').classList.toggle('rec', isRemoteRecording);
+        $('tallyRecBadge').textContent = activeRec ? 'REC ●' : (currentPhase === 'countdown' ? 'COUNTDOWN' : 'STANDBY');
+        $('tallyRecBadge').classList.toggle('rec', activeRec);
       }
       if ($('tallyDawBadge') && dawStatus) {
         const dawOk = Boolean(dawStatus.running || dawStatus.recordLed);
@@ -508,31 +566,9 @@ function renderMobileCompanionHtml({
         $('tallyDawBadge').classList.toggle('daw', dawOk);
       }
       if ($('btnTallyStop')) {
-        $('btnTallyStop').textContent = isRemoteRecording ? '停止联动录音' : '开始联动录音';
+        $('btnTallyStop').textContent = activeRec ? '停止联动录音' : '开始联动录音';
       }
     }
-
-    // Tab switching
-    $('tabNative').onclick = () => {
-      unlockAudioContext();
-      activeClientMode = 'native';
-      $('tabNative').classList.add('active');
-      $('tabWebCam').classList.remove('active');
-      $('panelNative').classList.remove('hidden');
-      $('panelUpload').classList.remove('hidden');
-      $('panelWebCam').classList.add('hidden');
-      sendClientStatus();
-    };
-    $('tabWebCam').onclick = () => {
-      unlockAudioContext();
-      activeClientMode = 'webcam';
-      $('tabWebCam').classList.add('active');
-      $('tabNative').classList.remove('active');
-      $('panelNative').classList.add('hidden');
-      $('panelUpload').classList.add('hidden');
-      $('panelWebCam').classList.remove('hidden');
-      sendClientStatus();
-    };
 
     if ($('btnOpenTally')) {
       $('btnOpenTally').onclick = () => {
@@ -547,7 +583,7 @@ function renderMobileCompanionHtml({
       };
     }
 
-    // Screen Wake Lock management (Issue #18)
+    // Screen Wake Lock management
     async function requestWakeLock() {
       try {
         if (typeof navigator !== 'undefined' && navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
@@ -692,7 +728,7 @@ function renderMobileCompanionHtml({
         activeCountdownCancel = null;
         fn();
       }
-      $('countdownOverlay').classList.add('hidden');
+      if ($('countdownOverlay')) $('countdownOverlay').classList.add('hidden');
     }
 
     if ($('btnCancelCountdown')) {
@@ -721,29 +757,29 @@ function renderMobileCompanionHtml({
 
     async function runCountdown(sec, syncBeep, expectedSeq, { beatMs = 1000, desktopChirpPrimary = false } = {}) {
       if (!sec || sec <= 0) return expectedSeq === syncSessionSeq;
-      $('countdownSub').textContent = syncBeep ? '准备起拍（同步脉冲音）' : '准备起拍（静音倒计时）';
-      $('countdownOverlay').classList.remove('hidden');
+      if ($('countdownSub')) $('countdownSub').textContent = syncBeep ? '准备起拍（同步脉冲音）' : '准备起拍（静音倒计时）';
+      if ($('countdownOverlay')) $('countdownOverlay').classList.remove('hidden');
       for (let i = sec; i >= 1; i--) {
         if (expectedSeq !== syncSessionSeq) {
-          $('countdownOverlay').classList.add('hidden');
+          if ($('countdownOverlay')) $('countdownOverlay').classList.add('hidden');
           return false;
         }
-        $('countdownNum').textContent = String(i);
+        if ($('countdownNum')) $('countdownNum').textContent = String(i);
         if (syncBeep && !desktopChirpPrimary) playSyncBeep(880, 65);
         const ok = await waitCancellable(beatMs);
         if (!ok || expectedSeq !== syncSessionSeq) {
-          $('countdownOverlay').classList.add('hidden');
+          if ($('countdownOverlay')) $('countdownOverlay').classList.add('hidden');
           return false;
         }
       }
       if (expectedSeq !== syncSessionSeq) {
-        $('countdownOverlay').classList.add('hidden');
+        if ($('countdownOverlay')) $('countdownOverlay').classList.add('hidden');
         return false;
       }
-      $('countdownNum').textContent = 'GO';
+      if ($('countdownNum')) $('countdownNum').textContent = 'GO';
       if (syncBeep && !desktopChirpPrimary) playSyncBeep(1760, 110);
       const okGo = await waitCancellable(220);
-      $('countdownOverlay').classList.add('hidden');
+      if ($('countdownOverlay')) $('countdownOverlay').classList.add('hidden');
       return okGo && expectedSeq === syncSessionSeq;
     }
 
@@ -754,27 +790,26 @@ function renderMobileCompanionHtml({
       return m + ':' + s;
     }
 
-    function startClock(key, initialElapsedMs = 0) {
-      const slot = clocks[key];
+    function startClock(key = 'webcam', initialElapsedMs = 0) {
+      const slot = clocks[key] || clocks.webcam;
       if (!slot) return;
       const el = $(slot.elId);
-      if (!el) return;
       clearInterval(slot.handle);
       slot.startAt = performance.now() - Math.max(0, initialElapsedMs);
-      el.classList.add('recording');
+      if (el) el.classList.add('recording');
       const initText = formatClockText((performance.now() - slot.startAt) / 1000);
-      el.textContent = initText;
-      if (key === 'remote' && $('tallyTimer')) $('tallyTimer').textContent = initText;
+      if (el) el.textContent = initText;
+      if ($('tallyTimer')) $('tallyTimer').textContent = initText;
       slot.handle = setInterval(() => {
         const sec = (performance.now() - slot.startAt) / 1000;
         const txt = formatClockText(sec);
-        el.textContent = txt;
-        if (key === 'remote' && $('tallyTimer')) $('tallyTimer').textContent = txt;
+        if (el) el.textContent = txt;
+        if ($('tallyTimer')) $('tallyTimer').textContent = txt;
       }, 100);
     }
 
-    function stopClock(key) {
-      const slot = clocks[key];
+    function stopClock(key = 'webcam') {
+      const slot = clocks[key] || clocks.webcam;
       if (!slot) return;
       clearInterval(slot.handle);
       slot.handle = null;
@@ -855,8 +890,8 @@ function renderMobileCompanionHtml({
       socket.onopen = () => {
         if (ws !== socket) return;
         wsReconnectAttempt = 0;
-        $('wsDot').classList.add('ok');
-        $('wsText').textContent = '已连电脑';
+        if ($('wsDot')) $('wsDot').classList.add('ok');
+        if ($('wsText')) $('wsText').textContent = '已连电脑';
         try {
           socket.send(JSON.stringify({
             type: 'hello',
@@ -877,13 +912,13 @@ function renderMobileCompanionHtml({
       socket.onclose = (ev) => {
         if (ws !== socket) return;
         clearPongWatchdog();
-        $('wsDot').classList.remove('ok');
+        if ($('wsDot')) $('wsDot').classList.remove('ok');
         const code = ev && ev.code ? ev.code : 0;
         if (code === 1008) {
-          $('wsText').textContent = '配对码已失效，请重新扫码';
+          if ($('wsText')) $('wsText').textContent = '配对码已失效，请重新扫码';
           return;
         }
-        $('wsText').textContent = '重连中...';
+        if ($('wsText')) $('wsText').textContent = '重连中...';
         scheduleWsReconnect(false);
       };
 
@@ -914,8 +949,6 @@ function renderMobileCompanionHtml({
 
         if (msg.type === 'recording_error') {
           const errText = msg.message || '联动录音启动失败';
-          $('uploadStatus').className = 'status-line err';
-          $('uploadStatus').textContent = errText;
           if ($('webCamStatus')) {
             $('webCamStatus').className = 'status-line err';
             $('webCamStatus').textContent = errText;
@@ -946,18 +979,17 @@ function renderMobileCompanionHtml({
           if (msg.isRecording) {
             if (!isRemoteRecording) {
               isRemoteRecording = true;
-              updateRemoteBtn();
               const elapsed = msg.startedAt
                 ? Math.max(0, (msg.serverTimeMs || Date.now()) - msg.startedAt)
                 : 0;
-              startClock('remote', elapsed);
+              if (!clocks.webcam.handle) {
+                startClock('webcam', elapsed);
+              }
             }
           } else {
             syncSessionSeq += 1;
             cancelCountdown();
             isRemoteRecording = false;
-            updateRemoteBtn();
-            stopClock('remote');
             // NEVER kill a local standalone recording when server reports idle on reconnect!
             if (!localStandaloneRecording) {
               if (mediaRecorder && mediaRecorder.state === 'recording') {
@@ -993,20 +1025,18 @@ function renderMobileCompanionHtml({
           if (mySeq !== syncSessionSeq) return;
           currentPhase = 'recording';
           isRemoteRecording = true;
-          updateRemoteBtn();
           updateTallyUi();
-          startClock('remote', 0);
           if (hasLiveTracks(camStream) && (!mediaRecorder || mediaRecorder.state !== 'recording')) {
             startWebCamRecording({ standalone: false });
+          } else if (!clocks.webcam.handle) {
+            startClock('webcam', 0);
           }
         } else if (msg.type === 'sync_stop') {
           syncSessionSeq += 1;
           cancelCountdown();
           currentPhase = 'idle';
           isRemoteRecording = false;
-          updateRemoteBtn();
           updateTallyUi();
-          stopClock('remote');
           if (mediaRecorder && mediaRecorder.state === 'recording') {
             if (msg.discard && activeStreamUpload && activeStreamUpload.uploadId) {
               activeStreamUpload.discarded = true;
@@ -1066,17 +1096,6 @@ function renderMobileCompanionHtml({
     window.addEventListener('pageshow', () => probeConnectionOnWake());
     window.addEventListener('online', () => probeConnectionOnWake());
 
-    function updateRemoteBtn() {
-      const btn = $('btnRemoteToggle');
-      if (isRemoteRecording) {
-        btn.classList.add('recording');
-        btn.textContent = '停止 Studio Pro / One 录音';
-      } else {
-        btn.classList.remove('recording');
-        btn.textContent = '开始联动 Studio Pro / One 录音';
-      }
-    }
-
     function resetWebCamRecordButton() {
       const btn = $('btnSyncCamToggle');
       if (btn) {
@@ -1086,20 +1105,28 @@ function renderMobileCompanionHtml({
       if ($('btnFlipCam')) $('btnFlipCam').disabled = false;
       if ($('btnStartCam')) $('btnStartCam').disabled = false;
       localStandaloneRecording = false;
+      updateTallyUi();
     }
 
-    function triggerRemoteToggle() {
+    async function triggerWebCamSyncToggle() {
       unlockAudioContext();
-      if (!ws || ws.readyState !== 1) {
-        $('uploadStatus').textContent = '未连接到电脑，请确认在同一 Wi-Fi';
-        $('uploadStatus').className = 'status-line err';
-        probeConnectionOnWake();
+      const isRec = Boolean((mediaRecorder && mediaRecorder.state === 'recording') || isRemoteRecording);
+      if (isRec) {
+        if (ws && ws.readyState === 1) {
+          ws.send(JSON.stringify({ type: 'mobile_request_stop' }));
+        } else if (mediaRecorder && mediaRecorder.state === 'recording') {
+          mediaRecorder.stop();
+        }
         return;
       }
-      if (!isRemoteRecording) {
+      if (!hasLiveTracks(camStream)) {
+        await initWebCam();
+      }
+      if (!hasLiveTracks(camStream)) return;
+      if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify({ type: 'mobile_request_start' }));
       } else {
-        ws.send(JSON.stringify({ type: 'mobile_request_stop' }));
+        startWebCamRecording({ standalone: true });
       }
     }
 
@@ -1125,13 +1152,11 @@ function renderMobileCompanionHtml({
       }
     }
 
-    $('btnRemoteToggle').onclick = triggerRemoteToggle;
-    if ($('btnTallyStop')) $('btnTallyStop').onclick = triggerRemoteToggle;
-    if ($('btnNgDiscardRestart')) $('btnNgDiscardRestart').onclick = triggerNgDiscardRestart;
+    if ($('btnTallyStop')) $('btnTallyStop').onclick = triggerWebCamSyncToggle;
     if ($('btnWebCamNgRestart')) $('btnWebCamNgRestart').onclick = triggerNgDiscardRestart;
     if ($('btnTallyNg')) $('btnTallyNg').onclick = triggerNgDiscardRestart;
 
-    // Bluetooth HID foot-pedal keyboard listener (Issue #24)
+    // Bluetooth HID foot-pedal keyboard listener
     document.addEventListener('keydown', (e) => {
       const hidChk = $('chkHidFootPedal');
       if (hidChk && hidChk.checked === false) return;
@@ -1140,7 +1165,7 @@ function renderMobileCompanionHtml({
       const key = e && (e.code || e.key);
       if (key === 'Space' || key === ' ' || key === 'Enter' || key === 'PageDown' || key === 'ArrowRight') {
         if (e && typeof e.preventDefault === 'function') e.preventDefault();
-        triggerRemoteToggle();
+        triggerWebCamSyncToggle();
       } else if (key === 'Escape' || key === 'PageUp' || key === 'ArrowLeft') {
         if (e && typeof e.preventDefault === 'function') e.preventDefault();
         if (currentPhase === 'countdown') {
@@ -1154,37 +1179,6 @@ function renderMobileCompanionHtml({
         }
       }
     });
-
-    // Native 4K Camera capture & Photos/Files upload
-    $('btnShootNative').onclick = () => {
-      unlockAudioContext();
-      if (isUploading) {
-        $('uploadStatus').className = 'status-line err';
-        $('uploadStatus').textContent = '当前有视频正在上传，请等待完成或先点击取消上传';
-        return;
-      }
-      $('fileCapture').click();
-    };
-    $('btnPickLibrary').onclick = () => {
-      unlockAudioContext();
-      if (isUploading) {
-        $('uploadStatus').className = 'status-line err';
-        $('uploadStatus').textContent = '当前有视频正在上传，请等待完成或先点击取消上传';
-        return;
-      }
-      $('fileLibrary').click();
-    };
-    if ($('btnPickRawFiles')) {
-      $('btnPickRawFiles').onclick = () => {
-        unlockAudioContext();
-        if (isUploading) {
-          $('uploadStatus').className = 'status-line err';
-          $('uploadStatus').textContent = '当前有视频正在上传，请等待完成或先点击取消上传';
-          return;
-        }
-        if ($('fileRawFiles')) $('fileRawFiles').click();
-      };
-    }
 
     function offerLocalDownloadFallback(file) {
       if (!file || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
@@ -1203,14 +1197,13 @@ function renderMobileCompanionHtml({
       activeUploadAbort = ctrl;
       const headersBase = pairingToken ? { 'X-ToneSync-Token': pairingToken } : {};
       const fp = [file.name || 'video', file.size, file.lastModified || 0].join(':');
-      const batchPrefix = batchTotalCount > 1 ? ('[' + (batchDoneCount + 1) + '/' + batchTotalCount + '] ') : '';
 
       try {
         const initRes = await fetch('/api/v1/uploads/init', {
           method: 'POST',
           headers: { ...headersBase, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            fileName: file.name || ('iphone_' + Date.now() + '.mp4'),
+            fileName: file.name || ('iphone_sync_' + Date.now() + '.mp4'),
             totalSize: file.size,
             mode: 'resumable',
             fingerprint: fp,
@@ -1248,7 +1241,7 @@ function renderMobileCompanionHtml({
           ui.barEl.style.width = pct + '%';
           const elapsed = Math.max(0.1, (performance.now() - started) / 1000);
           const mbps = ((offset / 1048576) / elapsed).toFixed(1);
-          ui.statusEl.textContent = batchPrefix + '分片传输中 ' + pct + '% (' + mbps + ' MB/s)';
+          ui.statusEl.textContent = '分片传输中 ' + pct + '% (' + mbps + ' MB/s)';
         }
 
         const doneRes = await fetch('/api/v1/uploads/' + uploadId + '/complete', {
@@ -1265,52 +1258,23 @@ function renderMobileCompanionHtml({
         isUploading = false;
         activeUploadAbort = null;
         lastUploadFile = null;
-        batchDoneCount += 1;
         ui.barEl.style.width = '100%';
         ui.statusEl.className = 'status-line ok';
-        ui.statusEl.textContent = batchPrefix + '回传完成！电脑端已自动导入并准备对轨。';
+        ui.statusEl.textContent = '回传完成！电脑端已自动导入并准备对轨。';
         updateUploadActionButtons(ui, { showRetry: false, showCancel: false, showDownload: false });
-        drainBatchQueue(ui.target);
       } catch (err) {
         isUploading = false;
         activeUploadAbort = null;
         ui.statusEl.className = 'status-line err';
         const isAbort = err && err.name === 'AbortError';
         ui.statusEl.textContent = (isAbort ? '已取消本次上传' : ('上传失败：' + (err.message || String(err)))) + '（支持断点续传，点「重新上传」防丢片）';
-        updateUploadActionButtons(ui, { showRetry: true, showCancel: false, showDownload: ui.target === 'webcam' });
+        updateUploadActionButtons(ui, { showRetry: true, showCancel: false, showDownload: true });
       }
     }
 
-    function drainBatchQueue(target) {
-      if (isUploading || pendingBatchQueue.length === 0) {
-        if (pendingBatchQueue.length === 0) {
-          batchTotalCount = 0;
-          batchDoneCount = 0;
-        }
-        return;
-      }
-      const nextFile = pendingBatchQueue.shift();
-      if (nextFile) uploadVideoFile(nextFile, target);
-    }
-
-    function enqueueFilesForUpload(fileList, target = 'native') {
-      const arr = Array.from(fileList || []).filter(Boolean);
-      if (arr.length === 0) return;
-      if (arr.length === 1 && !isUploading) {
-        batchTotalCount = 1;
-        batchDoneCount = 0;
-        uploadVideoFile(arr[0], target);
-        return;
-      }
-      batchTotalCount = (isUploading ? batchTotalCount : 0) + arr.length;
-      if (!isUploading) batchDoneCount = 0;
-      pendingBatchQueue.push(...arr);
-      drainBatchQueue(target);
-    }
-
-    function uploadVideoFile(file, target = 'native') {
+    function uploadVideoFile(file) {
       if (!file) return false;
-      const ui = getUploadUi(target);
+      const ui = getUploadUi();
       if (isUploading) {
         ui.statusEl.className = 'status-line err';
         ui.statusEl.textContent = '已有视频正在上传中，请等待完成或点击「取消上传」';
@@ -1319,22 +1283,20 @@ function renderMobileCompanionHtml({
 
       isUploading = true;
       lastUploadFile = file;
-      lastUploadTarget = ui.target;
 
       ui.wrapEl.classList.remove('hidden');
       ui.barEl.style.width = '0%';
       ui.statusEl.className = 'status-line';
-      ui.statusEl.textContent = '正在回传 ' + (file.name || 'iphone_video.mp4') + ' (' + (file.size / 1048576).toFixed(1) + ' MB)...';
+      ui.statusEl.textContent = '正在回传 ' + (file.name || 'iphone_sync.mp4') + ' (' + (file.size / 1048576).toFixed(1) + ' MB)...';
       updateUploadActionButtons(ui, { showRetry: false, showCancel: true, showDownload: false });
 
-      // Use resumable chunked upload when modern fetch + Blob.slice is available; fallback to XHR for legacy/sandbox (C6)
       if (supportsChunkedFetchUpload()) {
         uploadVideoFileChunked(file, ui);
         return true;
       }
 
       const form = new FormData();
-      form.append('video', file, file.name || ('iphone_' + Date.now() + '.mp4'));
+      form.append('video', file, file.name || ('iphone_sync_' + Date.now() + '.mp4'));
 
       const xhr = new XMLHttpRequest();
       activeUploadXhr = xhr;
@@ -1350,7 +1312,7 @@ function renderMobileCompanionHtml({
         activeUploadXhr = null;
         ui.statusEl.className = 'status-line err';
         ui.statusEl.textContent = msg + '（素材已保留，可点「重新上传」防丢片）';
-        updateUploadActionButtons(ui, { showRetry: true, showCancel: false, showDownload: ui.target === 'webcam' });
+        updateUploadActionButtons(ui, { showRetry: true, showCancel: false, showDownload: true });
       };
 
       xhr.upload.onprogress = (e) => {
@@ -1372,7 +1334,6 @@ function renderMobileCompanionHtml({
           ui.statusEl.className = 'status-line ok';
           ui.statusEl.textContent = '回传完成！电脑端已自动导入并准备对轨。';
           updateUploadActionButtons(ui, { showRetry: false, showCancel: false, showDownload: false });
-          drainBatchQueue(ui.target);
         } else {
           let detail = 'HTTP ' + xhr.status;
           try {
@@ -1392,7 +1353,6 @@ function renderMobileCompanionHtml({
     }
 
     function cancelActiveUpload() {
-      pendingBatchQueue = [];
       if (activeUploadAbort) {
         try { activeUploadAbort.abort(); } catch {}
       }
@@ -1401,37 +1361,19 @@ function renderMobileCompanionHtml({
       }
     }
 
-    function retryLastUpload(target) {
+    function retryLastUpload() {
       if (!lastUploadFile || isUploading) return;
-      uploadVideoFile(lastUploadFile, target || lastUploadTarget);
+      uploadVideoFile(lastUploadFile);
     }
 
-    $('btnRetryUpload').onclick = () => retryLastUpload('native');
-    $('btnCancelUpload').onclick = () => cancelActiveUpload();
     if ($('btnWebCamRetryUpload')) {
-      $('btnWebCamRetryUpload').onclick = () => retryLastUpload('webcam');
+      $('btnWebCamRetryUpload').onclick = () => retryLastUpload();
+    }
+    if ($('btnWebCamCancelUpload')) {
       $('btnWebCamCancelUpload').onclick = () => cancelActiveUpload();
     }
     if ($('btnWebCamDownloadFallback')) {
       $('btnWebCamDownloadFallback').onclick = () => offerLocalDownloadFallback(lastUploadFile);
-    }
-
-    $('fileCapture').onchange = (e) => {
-      const f = e.target.files && e.target.files[0];
-      e.target.value = '';
-      if (f) uploadVideoFile(f, 'native');
-    };
-    $('fileLibrary').onchange = (e) => {
-      const list = e.target.files;
-      e.target.value = '';
-      if (list && list.length > 0) enqueueFilesForUpload(list, 'native');
-    };
-    if ($('fileRawFiles')) {
-      $('fileRawFiles').onchange = (e) => {
-        const list = e.target.files;
-        e.target.value = '';
-        if (list && list.length > 0) enqueueFilesForUpload(list, 'native');
-      };
     }
 
     // Dynamic preview aspect ratio for portrait / landscape video
@@ -1475,7 +1417,7 @@ function renderMobileCompanionHtml({
       } catch {}
     }
 
-    // WebCam HTTPS mode (Issue #18)
+    // WebCam HTTPS mode
     async function initWebCam() {
       if (mediaRecorder && mediaRecorder.state === 'recording') {
         $('webCamStatus').className = 'status-line err';
@@ -1484,7 +1426,7 @@ function renderMobileCompanionHtml({
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         $('webCamStatus').className = 'status-line err';
-        $('webCamStatus').textContent = '当前页面不支持摄像头 API，请使用 HTTPS 模式';
+        $('webCamStatus').textContent = '当前浏览器不支持摄像头 API，请使用 iPhone 系统 Safari 并通过 HTTPS 打开';
         return false;
       }
       stopCamAudioMeter();
@@ -1508,7 +1450,7 @@ function renderMobileCompanionHtml({
         videoConstraint.facingMode = facingMode;
       }
 
-      // Preserve exact C6 audio constraint contract when getSupportedConstraints is absent
+      // Preserve exact audio constraint contract (disable voice processing for acoustic guitar room capture)
       const audioConstraint = {
         echoCancellation: false,
         noiseSuppression: false,
@@ -1643,7 +1585,7 @@ function renderMobileCompanionHtml({
       }
       if (typeof window.MediaRecorder === 'undefined') {
         $('webCamStatus').className = 'status-line err';
-        $('webCamStatus').textContent = '当前浏览器不支持网页录制（MediaRecorder），请使用 iPhone 系统 Safari 打开或改用「原生 4K 相机」模式';
+        $('webCamStatus').textContent = '当前浏览器不支持网页录制（MediaRecorder），请使用 iPhone 系统 Safari 打开';
         return false;
       }
 
@@ -1756,7 +1698,7 @@ function renderMobileCompanionHtml({
           activeStreamUpload = null;
 
           if (st && !st.failed) {
-            const ui = getUploadUi('webcam');
+            const ui = getUploadUi();
             st.queue.then(async () => {
               if (!st.uploadId || st.failed) return;
               const headers = pairingToken ? { 'X-ToneSync-Token': pairingToken, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
@@ -1828,11 +1770,11 @@ function renderMobileCompanionHtml({
           const blob = new Blob(recordedChunks, { type: fmt.mimeType });
           if (!blob.size) {
             $('webCamStatus').className = 'status-line err';
-            $('webCamStatus').textContent = '未捕获到有效视频数据（0 字节），请重试或切换原生相机模式';
+            $('webCamStatus').textContent = '未捕获到有效视频数据（0 字节），请重新启动摄像头后重试';
             return;
           }
           const file = new File([blob], 'iphone_sync_' + Date.now() + '.' + fmt.ext, { type: fmt.mimeType });
-          uploadVideoFile(file, 'webcam');
+          uploadVideoFile(file);
         };
 
         mediaRecorder.start(1000);
@@ -1842,6 +1784,7 @@ function renderMobileCompanionHtml({
         $('btnSyncCamToggle').textContent = '停止录制并自动回传对轨';
         if ($('btnFlipCam')) $('btnFlipCam').disabled = true;
         if ($('btnStartCam')) $('btnStartCam').disabled = true;
+        updateTallyUi();
         return true;
       } catch (err) {
         mediaRecorder = null;
@@ -1850,7 +1793,7 @@ function renderMobileCompanionHtml({
         resetWebCamRecordButton();
         const msg = err && err.message ? err.message : String(err);
         $('webCamStatus').className = 'status-line err';
-        $('webCamStatus').textContent = '无法启动网页录制：' + msg + '（请改用系统 Safari 或原生 4K 相机模式）';
+        $('webCamStatus').textContent = '无法启动网页录制：' + msg + '（请使用 iPhone 系统 Safari 打开）';
         if (ws && ws.readyState === 1) {
           try { ws.send(JSON.stringify({ type: 'mobile_rec_failed', reason: msg })); } catch {}
         }
@@ -1863,6 +1806,8 @@ function renderMobileCompanionHtml({
         unlockAudioContext();
         initWebCam();
       };
+    }
+    if ($('btnFlipCam')) {
       $('btnFlipCam').onclick = async () => {
         unlockAudioContext();
         if (mediaRecorder && mediaRecorder.state === 'recording') {
@@ -1878,26 +1823,9 @@ function renderMobileCompanionHtml({
           facingMode = prevFacing;
         }
       };
-      $('btnSyncCamToggle').onclick = async () => {
-        unlockAudioContext();
-        if (!hasLiveTracks(camStream)) {
-          await initWebCam();
-        }
-        if (!hasLiveTracks(camStream)) return;
-        if (!mediaRecorder || mediaRecorder.state !== 'recording') {
-          if (ws && ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'mobile_request_start' }));
-          } else {
-            startWebCamRecording({ standalone: true });
-          }
-        } else {
-          if (ws && ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'mobile_request_stop' }));
-          } else {
-            mediaRecorder.stop();
-          }
-        }
-      };
+    }
+    if ($('btnSyncCamToggle')) {
+      $('btnSyncCamToggle').onclick = triggerWebCamSyncToggle;
     }
 
     connectWs();

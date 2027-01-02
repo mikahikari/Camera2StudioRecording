@@ -8,7 +8,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { ALLOWED_VIDEO_EXTS, isPathInsideDir } = require('./security');
+const { ALLOWED_VIDEO_EXTS, isPathInsideDir, validateLocalPathString } = require('./security');
 const { remuxStreamRecording } = require('./ffmpeg');
 
 const DEFAULT_MAX_CONCURRENT_UPLOADS = 4;
@@ -87,17 +87,36 @@ function unlinkSafe(filePath) {
   return fs.promises.unlink(filePath).catch(() => {});
 }
 
-async function moveFileAcrossFs(srcPath, destPath) {
+async function moveFileAcrossFs(
+  srcPath,
+  destPath,
+  { renameFn = fs.promises.rename, copyFileFn = fs.promises.copyFile, unlinkFn = unlinkSafe } = {}
+) {
   try {
-    await fs.promises.rename(srcPath, destPath);
+    await renameFn(srcPath, destPath);
+    return;
   } catch (err) {
-    if (err && err.code === 'EXDEV') {
-      await fs.promises.copyFile(srcPath, destPath);
-      await unlinkSafe(srcPath);
-      return;
+    if (!err || err.code !== 'EXDEV') {
+      throw err;
     }
-    throw err;
   }
+
+  // Windows cross-drive EXDEV fallback: copy to hidden temp file on destination volume,
+  // atomically rename into place, then remove source so destination never holds partial files.
+  const destDir = path.dirname(destPath);
+  await fs.promises.mkdir(destDir, { recursive: true });
+  const tmpDest = path.join(
+    destDir,
+    `.moving_${process.pid}_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.tmp`
+  );
+  try {
+    await copyFileFn(srcPath, tmpDest);
+    await fs.promises.rename(tmpDest, destPath);
+  } catch (copyErr) {
+    await unlinkFn(tmpDest);
+    throw copyErr;
+  }
+  await unlinkFn(srcPath);
 }
 
 async function checkDiskFreeSpace(targetDir, requiredBytes, headroomBytes = DEFAULT_MIN_DISK_HEADROOM_BYTES) {
@@ -153,6 +172,15 @@ class UploadEngine {
       this.cleanupStaleUploads().catch(() => {});
     }, 30 * 60 * 1000);
     if (this._gcTimer.unref) this._gcTimer.unref();
+  }
+
+  setUploadsDir(dirPath) {
+    const clean = validateLocalPathString(dirPath, 'videoUploadDir', { allowEmpty: false });
+    const resolved = path.resolve(clean);
+    fs.mkdirSync(resolved, { recursive: true });
+    this.uploadsDir = resolved;
+    this._stagingInsideUploads = isPathInsideDir(this.stagingDir, this.uploadsDir);
+    return this.uploadsDir;
   }
 
   _ensureStagingDir() {
@@ -475,11 +503,12 @@ class UploadEngine {
         throw createUploadError(400, '上传的视频文件为空（0 字节）');
       }
 
-      fs.mkdirSync(this.uploadsDir, { recursive: true });
+      const targetUploadsDir = path.resolve(this.uploadsDir);
+      fs.mkdirSync(targetUploadsDir, { recursive: true });
       const stem = sanitizeBaseStem(session.fileName, session.ext);
       const outName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${stem}${session.ext}`;
-      const finalPath = path.join(this.uploadsDir, outName);
-      if (!isPathInsideDir(finalPath, this.uploadsDir)) {
+      const finalPath = path.join(targetUploadsDir, outName);
+      if (!isPathInsideDir(finalPath, targetUploadsDir)) {
         throw createUploadError(400, '非法输出文件路径');
       }
 
@@ -581,8 +610,9 @@ class UploadEngine {
       throw createUploadError(413, '上传视频超出大小限制');
     }
 
+    const targetUploadsDir = path.resolve(this.uploadsDir);
     const disk = await checkDiskFreeSpace(
-      this.uploadsDir,
+      targetUploadsDir,
       Number.isFinite(contentLength) ? contentLength : 0,
       this.minDiskHeadroomBytes
     );
@@ -590,9 +620,9 @@ class UploadEngine {
       throw createUploadError(507, '磁盘剩余空间不足');
     }
 
-    fs.mkdirSync(this.uploadsDir, { recursive: true });
+    fs.mkdirSync(targetUploadsDir, { recursive: true });
     const tmpName = `.raw_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.tmp`;
-    const tmpPath = path.join(this.uploadsDir, tmpName);
+    const tmpPath = path.join(targetUploadsDir, tmpName);
     let finalPath = null;
     let totalBytes = 0;
     const headChunks = [];
@@ -654,8 +684,8 @@ class UploadEngine {
       const originalName = baseName || `shortcut_video_${Date.now()}${chosenExt}`;
       const stem = sanitizeBaseStem(originalName, chosenExt);
       const outName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${stem}${chosenExt}`;
-      finalPath = path.join(this.uploadsDir, outName);
-      if (!isPathInsideDir(finalPath, this.uploadsDir)) {
+      finalPath = path.join(targetUploadsDir, outName);
+      if (!isPathInsideDir(finalPath, targetUploadsDir)) {
         throw createUploadError(400, '非法目标上传路径');
       }
       await moveFileAcrossFs(tmpPath, finalPath);
@@ -740,5 +770,7 @@ module.exports = {
   isValidUploadId,
   sniffVideoContainer,
   checkDiskFreeSpace,
+  moveFileAcrossFs,
+  moveFileCrossDevice: moveFileAcrossFs,
   UploadEngine,
 };
